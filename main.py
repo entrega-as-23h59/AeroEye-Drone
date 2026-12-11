@@ -63,4 +63,4 @@ def main(interface, port=80):
 
 
 if __name__ == "__main__":
-    main("wlp1s0", 8080)
+    main("wlan0", 80)

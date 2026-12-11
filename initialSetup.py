@@ -2,7 +2,7 @@ import os
 import shutil
 import subprocess
 import threading
-from flask import Flask, redirect, render_template_string, request
+from flask import Flask, make_response, redirect, render_template_string, request
 from werkzeug.serving import make_server
 
 HTML_PAGE = """
@@ -53,6 +53,8 @@ HTML_PAGE = """
 
 
 class InitialSetup:
+    DNSMASQ_CONF = "/etc/NetworkManager/dnsmasq-shared.d/aeroeye-captive.conf"
+
     def __init__(
         self,
         dotenv_path: str,
@@ -72,6 +74,18 @@ class InitialSetup:
         self.target_wifi_ssid: str | None = None
         self.target_wifi_password: str | None = None
 
+    def _configure_captive_dns(self, enable: bool):
+        """Configures NetworkManager's shared dnsmasq to resolve all domains to 10.42.0.1."""
+        try:
+            if enable:
+                os.makedirs(os.path.dirname(self.DNSMASQ_CONF), exist_ok=True)
+                with open(self.DNSMASQ_CONF, "w") as f:
+                    f.write("address=/#/10.42.0.1\n")
+            elif os.path.exists(self.DNSMASQ_CONF):
+                os.remove(self.DNSMASQ_CONF)
+        except PermissionError:
+            pass
+
     def _set_firewall_port(self, allow: bool):
         """Opens or closes the port in firewalld's nm-shared zone if firewalld is installed."""
         if not self._has_firewalld:
@@ -84,6 +98,7 @@ class InitialSetup:
         )
 
     def _enable_hotspot(self):
+        self._configure_captive_dns(enable=True)
         subprocess.run(["nmcli", "device", "disconnect", self.interface], stderr=subprocess.DEVNULL)
         subprocess.run(["nmcli", "connection", "delete", self.con_name], stderr=subprocess.DEVNULL)
         subprocess.run(
@@ -92,6 +107,8 @@ class InitialSetup:
                 "ifname", self.interface,
                 "con-name", self.con_name,
                 "ssid", self.ssid,
+                "band", "bg",
+                "channel", "6",
                 "password", self.password,
             ],
             check=True,
@@ -100,12 +117,13 @@ class InitialSetup:
 
     def _disable_hotspot(self):
         self._set_firewall_port(allow=False)
+        self._configure_captive_dns(enable=False)
         subprocess.run(["nmcli", "connection", "down", self.con_name], stderr=subprocess.DEVNULL)
         subprocess.run(["nmcli", "connection", "delete", self.con_name], stderr=subprocess.DEVNULL)
 
         if self.target_wifi_ssid:
-            # Remove any old saved profile with the same SSID to avoid password conflicts
             subprocess.run(["nmcli", "connection", "delete", self.target_wifi_ssid], stderr=subprocess.DEVNULL)
+            subprocess.run(["nmcli", "device", "wifi", "rescan", "ifname", self.interface], stderr=subprocess.DEVNULL)
             cmd = ["nmcli", "device", "wifi", "connect", self.target_wifi_ssid, "ifname", self.interface]
             if self.target_wifi_password:
                 cmd.extend(["password", self.target_wifi_password])
@@ -132,7 +150,24 @@ class InitialSetup:
 
         @app.route("/", methods=["GET"])
         def index():
-            return render_template_string(HTML_PAGE)
+            resp = make_response(render_template_string(HTML_PAGE), 200)
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            return resp
+
+        # Explicit OS Captive Portal endpoints (iOS, Android, Windows, Firefox)
+        @app.route("/hotspot-detect.html", methods=["GET"])
+        @app.route("/library/test/success.html", methods=["GET"])
+        @app.route("/generate_204", methods=["GET"])
+        @app.route("/gen_204", methods=["GET"])
+        @app.route("/connecttest.txt", methods=["GET"])
+        @app.route("/ncsi.txt", methods=["GET"])
+        @app.route("/canonical.html", methods=["GET"])
+        def captive_probe():
+            # Returning 200 HTML (without Apple's "Success" token) forces iOS/Android/Windows
+            # to recognize a captive portal and pop open the setup page automatically.
+            resp = make_response(render_template_string(HTML_PAGE), 200)
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            return resp
 
         @app.route("/save", methods=["POST"])
         def save():
