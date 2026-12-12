@@ -1,21 +1,28 @@
+from tools import print_warning
+from tools import print_info
 import threading
 from dotenv import dotenv_values
 from tokenManager import TokenManager
 from initialSetup import InitialSetup
+from tools import print_info, print_warning, print_error
 
 DOTENV_PATH = ".env"
 REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
 
 
-def run_camera():
+def run_camera(token_manager: TokenManager):
     # run ffmpeg command
+    print_info("Starting camera stream...")
     pass
 
 
-def run_AI(): pass
+def run_AI(token_manager: TokenManager):
+    print_info("Starting AI processing...")
+    pass
 
 
 def get_valid_env() -> dict[str, str] | None:
+    print_info("Validating .env file...")
     vals = dotenv_values(DOTENV_PATH)
     for key in REQUIRED_KEYS:
         value = vals.get(key)
@@ -25,6 +32,7 @@ def get_valid_env() -> dict[str, str] | None:
 
 
 def init_token_manager(env: dict[str, str]) -> TokenManager | None:
+    print_info("Initializing TokenManager...")
     token_manager = TokenManager(
         api_url=env["API_URL"],
         refresh_token=env["REFRESH_TOKEN"],
@@ -36,19 +44,22 @@ def init_token_manager(env: dict[str, str]) -> TokenManager | None:
     return token_manager
 
 
-def main(interface, port=80):
+def main(interface):
     env = get_valid_env()
 
     token_manager = None
     if not env:
-        InitialSetup(DOTENV_PATH, interface=interface, port=port).run()
+        print_warning("Missing or invalid .env file. Running initial setup...")
+        InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
         main(interface)
         return
 
     token_manager = init_token_manager(env)
 
+    print_info("Validating refresh token...")
     if token_manager == None:
-        InitialSetup(DOTENV_PATH, interface=interface, port=port).run()
+        print_warning("Invalid refresh token. Running initial setup...")
+        InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
         main(interface)
         return
 
@@ -63,4 +74,4 @@ def main(interface, port=80):
 
 
 if __name__ == "__main__":
-    main("wlan0", 80)
+    main("wlp1s0")

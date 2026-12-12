@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AeroEye BLE Provisioning</title>
+    <style>
+        :root {
+            --bg: #0f1115;
+            --card: #181b22;
+            --border: #2a2f3a;
+            --text: #f1f5f9;
+            --muted: #94a3b8;
+            --primary: #2563eb;
+            --primary-hover: #1d4ed8;
+            --success: #4ade80;
+            --error: #f87171;
+        }
+        body {
+            font-family: system-ui, -apple-system, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            padding: 1rem;
+            box-sizing: border-box;
+        }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 1.75rem;
+            width: 100%;
+            max-width: 400px;
+        }
+        h1 {
+            margin: 0 0 0.25rem 0;
+            font-size: 1.25rem;
+        }
+        p.subtitle {
+            margin: 0 0 1.25rem 0;
+            font-size: 0.85rem;
+            color: var(--muted);
+        }
+        hr {
+            border: none;
+            border-top: 1px solid var(--border);
+            margin: 1.1rem 0;
+        }
+        label {
+            display: block;
+            font-size: 0.8rem;
+            color: var(--muted);
+            margin-bottom: 0.3rem;
+        }
+        input {
+            width: 100%;
+            padding: 0.6rem 0.75rem;
+            margin-bottom: 0.9rem;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            color: var(--text);
+            font-size: 0.95rem;
+            box-sizing: border-box;
+        }
+        input:focus {
+            outline: none;
+            border-color: var(--primary);
+        }
+        button {
+            width: 100%;
+            padding: 0.75rem;
+            margin-top: 0.4rem;
+            background: var(--primary);
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            font-size: 0.95rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        button:hover:not(:disabled) {
+            background: var(--primary-hover);
+        }
+        button:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+        #status {
+            margin-top: 1rem;
+            font-size: 0.85rem;
+            line-height: 1.4;
+            min-height: 1.2em;
+            word-break: break-word;
+        }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>AeroEye Setup</h1>
+        <p class="subtitle">Pair via Bluetooth to configure Wi-Fi &amp; API credentials.</p>
+
+        <form id="setupForm">
+            <label for="wifiSsid">Wi-Fi SSID (w)</label>
+            <input type="text" id="wifiSsid" placeholder="vodafone-xxxxxxx" required>
+
+            <label for="wifiPass">Wi-Fi Password (c)</label>
+            <input type="password" id="wifiPass" placeholder="Leave blank if open network">
+
+            <hr>
+
+            <label for="apiUrl">API URL (u)</label>
+            <input type="url" id="apiUrl" placeholder="https://api.aeroeye.pt" required>
+
+            <label for="accessToken">Access Token (t)</label>
+            <input type="text" id="accessToken" placeholder="Laravel access token (optional)">
+
+            <label for="refreshToken">Refresh Token (r)</label>
+            <input type="text" id="refreshToken" placeholder="Laravel refresh token" required>
+
+            <label for="expiresIn">Expires In Seconds (e)</label>
+            <input type="number" id="expiresIn" value="900" min="60" required>
+
+            <button type="submit" id="submitBtn">Connect &amp; Send via Bluetooth</button>
+        </form>
+
+        <div id="status"></div>
+    </div>
+
+    <script>
+        const SERVICE_UUID = "a07498ca-ad5b-474e-940d-16f1fbe7e8cd";
+        const CHAR_UUID = "51ff12bb-3ed8-46e5-b4f9-d64e2fec021b";
+        const DEVICE_NAME = "AeroEye-Setup";
+        const CHUNK_SIZE = 180;
+
+        const form = document.getElementById("setupForm");
+        const submitBtn = document.getElementById("submitBtn");
+        const statusEl = document.getElementById("status");
+
+        function setStatus(msg, type = "info") {
+            statusEl.textContent = msg;
+            if (type === "success") statusEl.style.color = "var(--success)";
+            else if (type === "error") statusEl.style.color = "var(--error)";
+            else statusEl.style.color = "var(--muted)";
+        }
+
+        form.addEventListener("submit", async (e) => {
+            e.preventDefault();
+
+            if (!navigator.bluetooth) {
+                setStatus("Web Bluetooth is not supported in this browser. Use Chrome/Edge over HTTPS.", "error");
+                return;
+            }
+
+            const payload = {
+                u: document.getElementById("apiUrl").value.trim(),
+                w: document.getElementById("wifiSsid").value.trim(),
+                c: document.getElementById("wifiPass").value,
+                t: document.getElementById("accessToken").value.trim(),
+                r: document.getElementById("refreshToken").value.trim(),
+                e: parseInt(document.getElementById("expiresIn").value, 10) || 900
+            };
+
+            let device = null;
+            submitBtn.disabled = true;
+
+            try {
+                setStatus("Scanning for " + DEVICE_NAME + "...");
+                device = await navigator.bluetooth.requestDevice({
+                    filters: [{ name: DEVICE_NAME }],
+                    optionalServices: [SERVICE_UUID]
+                });
+
+                setStatus("Connecting to GATT server...");
+                const server = await device.gatt.connect();
+                const service = await server.getPrimaryService(SERVICE_UUID);
+                const characteristic = await service.getCharacteristic(CHAR_UUID);
+
+                const jsonStr = JSON.stringify(payload);
+                const bytes = new TextEncoder().encode(jsonStr);
+                const totalChunks = Math.ceil(bytes.length / CHUNK_SIZE);
+
+                for (let i = 0; i < totalChunks; i++) {
+                    const start = i * CHUNK_SIZE;
+                    const chunk = bytes.slice(start, start + CHUNK_SIZE);
+                    setStatus(`Sending data (${i + 1}/${totalChunks})...`);
+                    await characteristic.writeValueWithResponse(chunk);
+                }
+
+                setStatus("Provisioned! Drone is saving config and connecting to Wi-Fi.", "success");
+            } catch (err) {
+                setStatus("Error: " + err.message, "error");
+            } finally {
+                if (device && device.gatt && device.gatt.connected) {
+                    device.gatt.disconnect();
+                }
+                submitBtn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
