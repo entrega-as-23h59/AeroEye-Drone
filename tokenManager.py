@@ -2,11 +2,16 @@ import os
 import threading
 import time
 import requests
-from tools import print_info, print_warning, print_error
+from dotenv import set_key
+from tools import print_warning, print_error
 
 
 class AuthRevokedError(Exception):
     """Raised when the backend rejects the refresh token (401/403)."""
+
+
+class TokenRefreshError(Exception):
+    """Raised when the token could not be refreshed (network/server error)."""
 
 
 class TokenManager:
@@ -23,7 +28,13 @@ class TokenManager:
 
     def get_token(self) -> str:
         if self._needs_refresh():
-            self.rotate()
+            result = self.rotate()
+            if result is False:
+                raise AuthRevokedError("Refresh token rejected by server.")
+            if self._needs_refresh():
+                raise TokenRefreshError(
+                    "Could not refresh the access token (network or server error)."
+                )
         if self.access_token is None:
             raise AuthRevokedError("No valid access token available.")
         return self.access_token
@@ -34,7 +45,7 @@ class TokenManager:
             if not self._needs_refresh():
                 return
 
-            return self._rotate_with_retry(30, 2.0)  # arrond 15 minutes of retry, counting with exponential backoff
+            return self._rotate_with_retry(30, 2.0)  # ~15 minutes with capped exponential backoff
 
     def _rotate_with_retry(self, retries: int = 3, delay: float = 2.0) -> bool | None:
         for attempt in range(1, retries + 1):
@@ -50,20 +61,30 @@ class TokenManager:
                 resp.raise_for_status()
                 data = resp.json()
 
-                self.access_token = data["access_token"]
-                if "refresh_token" in data:
-                    self.refresh_token = data["refresh_token"]
+                access_token = data.get("access_token")
+                if not access_token:
+                    print_error("Refresh response is missing 'access_token'.")
+                    return None
+                self.access_token = access_token
 
-                expires_in = int(data.get("expires_in", 900))
+                new_refresh = data.get("refresh_token")
+                refresh_changed = (
+                    isinstance(new_refresh, str)
+                    and bool(new_refresh)
+                    and new_refresh != self.refresh_token
+                )
+                if refresh_changed:
+                    self.refresh_token = new_refresh
+
+                try:
+                    expires_in = int(data.get("expires_in", 900) or 900)
+                except (TypeError, ValueError):
+                    expires_in = 900
                 self.expires_at_monotonic = time.monotonic() + expires_in
 
-                tmp_path = f"{self.env_path}.tmp"
-                with open(tmp_path, "w") as f:
-                    f.write(f"API_URL={self.api_url}\nREFRESH_TOKEN={self.refresh_token}\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-
-                os.replace(tmp_path, self.env_path)
+                # .env is only rewritten when the refresh token actually changes.
+                if refresh_changed:
+                    self._persist()
                 return True
 
             except AuthRevokedError:
@@ -72,7 +93,31 @@ class TokenManager:
                 if attempt == retries:
                     return None
                 if self.api_url.startswith("https://example.com"):
-                    print_warning(f"Testing URL match, returning None")
+                    print_warning("Test URL matched, returning None")
                     return None
-                print_warning(f"Token refresh failed (attempt {attempt}/{retries}): {e}. Retrying in {delay * attempt:.1f}s...")
-                time.sleep(delay * attempt)
+                sleep_for = min(delay * (2 ** (attempt - 1)), 30.0)
+                print_warning(
+                    f"Token refresh failed (attempt {attempt}/{retries}): {e}. "
+                    f"Retrying in {sleep_for:.1f}s..."
+                )
+                time.sleep(sleep_for)
+
+    def _persist(self):
+        """Persist only API_URL and REFRESH_TOKEN.
+
+        The access token lives in memory and Wi-Fi credentials live in
+        NetworkManager. This is called only when the refresh token changes.
+        """
+        tmp_path = f"{self.env_path}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8"):
+                pass
+            set_key(tmp_path, "API_URL", self.api_url, quote_mode="always")
+            set_key(tmp_path, "REFRESH_TOKEN", self.refresh_token, quote_mode="always")
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.env_path)
+        except Exception as e:
+            print_error(f"Could not persist rotated token to {self.env_path}: {e}")
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)

@@ -1,4 +1,3 @@
-dotenv
+python-dotenv
 requests
-flask
 bless

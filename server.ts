@@ -1,4 +1,4 @@
-const validRefreshTokens = new Set<string>(["token_123"]);
+const validRefreshTokens = new Set<string>(["Token123"]);
 
 Bun.serve({
   port: 3031,

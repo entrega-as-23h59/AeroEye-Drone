@@ -90,6 +90,14 @@
             opacity: 0.6;
             cursor: not-allowed;
         }
+        button.secondary {
+            background: transparent;
+            border: 1px solid var(--border);
+            color: var(--text);
+        }
+        button.secondary:hover:not(:disabled) {
+            background: var(--bg);
+        }
         #status {
             margin-top: 1rem;
             font-size: 0.85rem;
@@ -105,102 +113,392 @@
         <p class="subtitle">Pair via Bluetooth to configure Wi-Fi &amp; API credentials.</p>
 
         <form id="setupForm">
-            <label for="wifiSsid">Wi-Fi SSID (w)</label>
+            <label for="wifiSsid">Wi-Fi SSID</label>
             <input type="text" id="wifiSsid" placeholder="vodafone-xxxxxxx" required>
 
-            <label for="wifiPass">Wi-Fi Password (c)</label>
+            <label for="wifiPass">Wi-Fi Password</label>
             <input type="password" id="wifiPass" placeholder="Leave blank if open network">
 
             <hr>
 
-            <label for="apiUrl">API URL (u)</label>
+            <label for="apiUrl">API URL</label>
             <input type="url" id="apiUrl" placeholder="https://api.aeroeye.pt" required>
 
-            <label for="accessToken">Access Token (t)</label>
-            <input type="text" id="accessToken" placeholder="Laravel access token (optional)">
-
-            <label for="refreshToken">Refresh Token (r)</label>
+            <label for="refreshToken">Refresh Token</label>
             <input type="text" id="refreshToken" placeholder="Laravel refresh token" required>
 
-            <label for="expiresIn">Expires In Seconds (e)</label>
-            <input type="number" id="expiresIn" value="900" min="60" required>
-
-            <button type="submit" id="submitBtn">Connect &amp; Send via Bluetooth</button>
+            <button type="submit" id="submitBtn">Pair &amp; Send via Bluetooth</button>
+            <button type="button" id="reconnectBtn" class="secondary" hidden>Reconnect to last device</button>
         </form>
 
         <div id="status"></div>
     </div>
 
     <script>
+        // The service UUID is the only identifier the web app needs. The
+        // characteristics are discovered by their properties, so adding a
+        // characteristic in firmware does not require changing this page.
         const SERVICE_UUID = "a07498ca-ad5b-474e-940d-16f1fbe7e8cd";
-        const CHAR_UUID = "51ff12bb-3ed8-46e5-b4f9-d64e2fec021b";
-        const DEVICE_NAME = "AeroEye-Setup";
+        const DEVICE_NAME_PREFIX = "AeroEye";
         const CHUNK_SIZE = 180;
+        const CONFIRM_TIMEOUT_MS = 60000;
+        const MAX_ATTEMPTS = 3;
+        const RETRY_DELAY_MS = 800;
+        const CONNECT_TIMEOUT_MS = 15000;
+        const GATT_OP_TIMEOUT_MS = 10000;
+        const NOTIFY_TIMEOUT_MS = 5000;
+        const RESET_FRAME = new Uint8Array(4); // length 0 = clear the device buffer
+        const LAST_DEVICE_KEY = "aeroeye.lastDeviceId";
 
         const form = document.getElementById("setupForm");
         const submitBtn = document.getElementById("submitBtn");
+        const reconnectBtn = document.getElementById("reconnectBtn");
         const statusEl = document.getElementById("status");
+
+        let knownDevice = null;
 
         function setStatus(msg, type = "info") {
             statusEl.textContent = msg;
-            if (type === "success") statusEl.style.color = "var(--success)";
-            else if (type === "error") statusEl.style.color = "var(--error)";
-            else statusEl.style.color = "var(--muted)";
+            statusEl.style.color =
+                type === "success" ? "var(--success)" :
+                type === "error" ? "var(--error)" : "var(--muted)";
+        }
+
+        function payloadFromForm() {
+            return {
+                u: document.getElementById("apiUrl").value.trim(),
+                w: document.getElementById("wifiSsid").value.trim(),
+                c: document.getElementById("wifiPass").value,
+                r: document.getElementById("refreshToken").value.trim()
+            };
+        }
+
+        // Frame = 4-byte big-endian length + UTF-8 JSON. This is robust even
+        // when a multi-byte character is split across BLE packets.
+        function encodeFrame(payload) {
+            const json = new TextEncoder().encode(JSON.stringify(payload));
+            const frame = new Uint8Array(4 + json.length);
+            new DataView(frame.buffer).setUint32(0, json.length, false);
+            frame.set(json, 4);
+            return frame;
+        }
+
+        async function findCharacteristics(service) {
+            const chars = await service.getCharacteristics();
+            const writeChar = chars.find(
+                (c) => c.properties.write || c.properties.writeWithoutResponse
+            );
+            const statusChar =
+                chars.find((c) => c.properties.notify || c.properties.indicate) ||
+                chars.find((c) => c.properties.read);
+            if (!writeChar) {
+                throw new Error("AeroEye service has no writable characteristic.");
+            }
+            return { writeChar, statusChar };
+        }
+
+        async function watchStatus(statusChar) {
+            if (!statusChar) {
+                return { done: Promise.resolve("sent"), arm() {}, stop() {} };
+            }
+
+            let settled = false;
+            let armed = false;
+            let resolveDone;
+            let pollTimer = null;
+            const done = new Promise((resolve) => { resolveDone = resolve; });
+
+            const finish = (result) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeoutTimer);
+                if (pollTimer) clearInterval(pollTimer);
+                statusChar.removeEventListener("characteristicvaluechanged", onValue);
+                try {
+                    const p = statusChar.stopNotifications?.();
+                    if (p && typeof p.catch === "function") p.catch(() => {});
+                } catch { /* ignore */ }
+                resolveDone(result);
+            };
+
+            const handleText = (text) => {
+                if (!armed) return;
+                text = (text || "").trim();
+                if (!text || text === "received" || text === "idle") return;
+                if (text === "ok") {
+                    finish("ok");
+                } else if (text.startsWith("error")) {
+                    finish(text);
+                } else if (text === "wifi:connecting") {
+                    setStatus("Device is joining Wi-Fi...");
+                } else {
+                    setStatus("Device: " + text);
+                }
+            };
+
+            const onValue = () => {
+                handleText(new TextDecoder().decode(statusChar.value));
+            };
+
+            const timeoutTimer = setTimeout(() => finish("timeout"), CONFIRM_TIMEOUT_MS);
+
+            statusChar.addEventListener("characteristicvaluechanged", onValue);
+            try {
+                await withTimeout(
+                    statusChar.startNotifications(),
+                    NOTIFY_TIMEOUT_MS,
+                    "startNotifications timed out"
+                );
+                const value = await withTimeout(
+                    statusChar.readValue(),
+                    NOTIFY_TIMEOUT_MS,
+                    "readValue timed out"
+                );
+                handleText(new TextDecoder().decode(value));
+            } catch {
+                // Notifications unavailable; poll the value if it is readable.
+                if (statusChar.properties.read) {
+                    pollTimer = setInterval(async () => {
+                        try {
+                            const value = await withTimeout(
+                                statusChar.readValue(),
+                                NOTIFY_TIMEOUT_MS,
+                                "readValue timed out"
+                            );
+                            handleText(new TextDecoder().decode(value));
+                        } catch { /* ignore transient read failures */ }
+                    }, 1000);
+                }
+            }
+
+            return {
+                done,
+                arm: () => { armed = true; },
+                stop: () => finish("cancelled")
+            };
+        }
+
+        function sleep(ms) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+        }
+
+        // Web Bluetooth promises have no timeout of their own. If the adapter is
+        // off or the device vanished, connect() can stay pending forever.
+        function withTimeout(promise, ms, message) {
+            let timer;
+            const timeout = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(message || "Timed out")), ms);
+            });
+            return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+        }
+
+        async function refreshDevice(device) {
+            if (!navigator.bluetooth?.getDevices) return device;
+            try {
+                const devices = await withTimeout(
+                    navigator.bluetooth.getDevices(),
+                    3000,
+                    "getDevices timed out"
+                );
+                return devices.find((d) => d.id === device.id) || device;
+            } catch {
+                return device;
+            }
+        }
+
+        async function provisionOnce(device, payload) {
+            let watcher = null;
+            try {
+                setStatus("Connecting to GATT server...");
+                const server = await withTimeout(
+                    device.gatt.connect(),
+                    CONNECT_TIMEOUT_MS,
+                    "GATT connect timed out"
+                );
+                const service = await withTimeout(
+                    server.getPrimaryService(SERVICE_UUID),
+                    GATT_OP_TIMEOUT_MS,
+                    "Service discovery timed out"
+                );
+                const { writeChar, statusChar } = await withTimeout(
+                    findCharacteristics(service),
+                    GATT_OP_TIMEOUT_MS,
+                    "Characteristic discovery timed out"
+                );
+
+                // Drop any half-received frame left by a previous attempt.
+                await withTimeout(
+                    writeChar.writeValueWithResponse(RESET_FRAME),
+                    GATT_OP_TIMEOUT_MS,
+                    "Reset write timed out"
+                );
+
+                watcher = await watchStatus(statusChar);
+
+                const frame = encodeFrame(payload);
+                const totalChunks = Math.ceil(frame.length / CHUNK_SIZE);
+                for (let i = 0; i < totalChunks; i++) {
+                    const start = i * CHUNK_SIZE;
+                    setStatus(`Sending data (${i + 1}/${totalChunks})...`);
+                    await withTimeout(
+                        writeChar.writeValueWithResponse(
+                            frame.slice(start, start + CHUNK_SIZE)
+                        ),
+                        GATT_OP_TIMEOUT_MS,
+                        "Write timed out"
+                    );
+                }
+
+                setStatus("Waiting for the device to join Wi-Fi...");
+                watcher.arm();
+                const result = await watcher.done;
+
+                if (result === "ok") {
+                    try {
+                        if (device.id) localStorage.setItem(LAST_DEVICE_KEY, device.id);
+                    } catch { /* localStorage may be unavailable */ }
+                    setStatus(
+                        "Provisioned! The drone is saving the config and joining Wi-Fi.",
+                        "success"
+                    );
+                    refreshKnownDevices();
+                } else if (result === "timeout") {
+                    setStatus(
+                        "Data sent, but the device did not confirm in time. " +
+                        "Check the Wi-Fi password and that the drone is in range.",
+                        "error"
+                    );
+                } else if (result === "sent") {
+                    setStatus(
+                        "Data sent. This device does not report provisioning status, " +
+                        "so verify it manually.",
+                        "success"
+                    );
+                } else {
+                    setStatus(
+                        "Provisioning failed: " + result.replace(/^error:/, ""),
+                        "error"
+                    );
+                }
+            } finally {
+                watcher?.stop();
+                try {
+                    device.gatt.disconnect();
+                } catch { /* ignore: already disconnected */ }
+            }
+        }
+
+        async function provision(device) {
+            const payload = payloadFromForm();
+            if (!payload.u || !payload.w || !payload.r) {
+                setStatus("API URL, Wi-Fi SSID and Refresh Token are required.", "error");
+                return;
+            }
+
+            submitBtn.disabled = true;
+            reconnectBtn.disabled = true;
+            let lastErr = null;
+            let current = device;
+
+            try {
+                for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                    try {
+                        await provisionOnce(current, payload);
+                        return;
+                    } catch (err) {
+                        lastErr = err;
+                        if (attempt >= MAX_ATTEMPTS) break;
+
+                        setStatus(
+                            `GATT error (attempt ${attempt}/${MAX_ATTEMPTS}): ` +
+                            `${err.message || err}. Retrying...`,
+                            "error"
+                        );
+                        // A fresh connection is what makes the retry reliable.
+                        try {
+                            current.gatt.disconnect();
+                        } catch { /* ignore: already disconnected */ }
+                        await sleep(RETRY_DELAY_MS * attempt);
+                        current = await refreshDevice(device);
+                    }
+                }
+                setStatus(
+                    `Failed after ${MAX_ATTEMPTS} attempts: ${lastErr?.message || lastErr}`,
+                    "error"
+                );
+            } finally {
+                submitBtn.disabled = false;
+                reconnectBtn.disabled = false;
+            }
         }
 
         form.addEventListener("submit", async (e) => {
             e.preventDefault();
 
             if (!navigator.bluetooth) {
-                setStatus("Web Bluetooth is not supported in this browser. Use Chrome/Edge over HTTPS.", "error");
+                setStatus(
+                    "Web Bluetooth is not supported in this browser. " +
+                    "Use Chrome/Edge over HTTPS.",
+                    "error"
+                );
                 return;
             }
 
-            const payload = {
-                u: document.getElementById("apiUrl").value.trim(),
-                w: document.getElementById("wifiSsid").value.trim(),
-                c: document.getElementById("wifiPass").value,
-                t: document.getElementById("accessToken").value.trim(),
-                r: document.getElementById("refreshToken").value.trim(),
-                e: parseInt(document.getElementById("expiresIn").value, 10) || 900
-            };
-
-            let device = null;
-            submitBtn.disabled = true;
-
             try {
-                setStatus("Scanning for " + DEVICE_NAME + "...");
-                device = await navigator.bluetooth.requestDevice({
-                    filters: [{ name: DEVICE_NAME }],
+                setStatus("Scanning for AeroEye devices...");
+                const device = await navigator.bluetooth.requestDevice({
+                    filters: [{ namePrefix: DEVICE_NAME_PREFIX }],
                     optionalServices: [SERVICE_UUID]
                 });
-
-                setStatus("Connecting to GATT server...");
-                const server = await device.gatt.connect();
-                const service = await server.getPrimaryService(SERVICE_UUID);
-                const characteristic = await service.getCharacteristic(CHAR_UUID);
-
-                const jsonStr = JSON.stringify(payload);
-                const bytes = new TextEncoder().encode(jsonStr);
-                const totalChunks = Math.ceil(bytes.length / CHUNK_SIZE);
-
-                for (let i = 0; i < totalChunks; i++) {
-                    const start = i * CHUNK_SIZE;
-                    const chunk = bytes.slice(start, start + CHUNK_SIZE);
-                    setStatus(`Sending data (${i + 1}/${totalChunks})...`);
-                    await characteristic.writeValueWithResponse(chunk);
-                }
-
-                setStatus("Provisioned! Drone is saving config and connecting to Wi-Fi.", "success");
+                await provision(device);
             } catch (err) {
-                setStatus("Error: " + err.message, "error");
-            } finally {
-                if (device && device.gatt && device.gatt.connected) {
-                    device.gatt.disconnect();
+                if (err.name === "NotFoundError") {
+                    setStatus(
+                        "No AeroEye device selected. Make sure it is powered on and advertising.",
+                        "error"
+                    );
+                } else {
+                    setStatus("Error: " + (err.message || err), "error");
                 }
-                submitBtn.disabled = false;
             }
         });
+
+        reconnectBtn.addEventListener("click", async () => {
+            if (!knownDevice) {
+                setStatus("No previously paired device found. Use the main button.", "error");
+                return;
+            }
+            await provision(knownDevice);
+        });
+
+        // Chrome lets an origin reconnect to devices the user already granted,
+        // without showing the chooser again.
+        async function refreshKnownDevices() {
+            if (!navigator.bluetooth?.getDevices) return;
+
+            try {
+                const devices = await withTimeout(
+                    navigator.bluetooth.getDevices(),
+                    3000,
+                    "getDevices timed out"
+                );
+                const savedId = localStorage.getItem(LAST_DEVICE_KEY);
+                knownDevice =
+                    devices.find((d) => d.id === savedId) ||
+                    devices.find((d) => (d.name || "").startsWith(DEVICE_NAME_PREFIX)) ||
+                    null;
+
+                reconnectBtn.hidden = !knownDevice;
+                if (knownDevice) {
+                    reconnectBtn.textContent = `Reconnect to ${knownDevice.name || "AeroEye"}`;
+                }
+            } catch {
+                // getDevices() may prompt for the bluetooth permission; ignore
+                // until the user has paired at least once.
+            }
+        }
+
+        refreshKnownDevices();
     </script>
 </body>
 </html>

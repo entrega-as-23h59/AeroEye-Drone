@@ -1,10 +1,12 @@
-from tools import print_warning
-from tools import print_info
+import subprocess
+import sys
 import threading
+
 from dotenv import dotenv_values
-from tokenManager import TokenManager
+
 from initialSetup import InitialSetup
-from tools import print_info, print_warning, print_error
+from tokenManager import AuthRevokedError, TokenManager, TokenRefreshError
+from tools import print_error, print_info, print_warning
 
 DOTENV_PATH = ".env"
 REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
@@ -27,40 +29,73 @@ def get_valid_env() -> dict[str, str] | None:
     for key in REQUIRED_KEYS:
         value = vals.get(key)
         if not value or not value.strip():
+            print_warning(f"Missing required key '{key}' in {DOTENV_PATH}.")
             return None
     return {k: v.strip() for k, v in vals.items() if v is not None}
 
 
-def init_token_manager(env: dict[str, str]) -> TokenManager | None:
+def detect_wifi_interface(default: str = "wlan0") -> str:
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "DEVICE,TYPE", "device"],
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return default
+
+    for line in out.splitlines():
+        device, _, device_type = line.partition(":")
+        if device_type == "wifi" and device:
+            return device
+    return default
+
+
+def init_token_manager(env: dict[str, str]) -> TokenManager | None | bool:
     print_info("Initializing TokenManager...")
     token_manager = TokenManager(
         api_url=env["API_URL"],
         refresh_token=env["REFRESH_TOKEN"],
         env_path=DOTENV_PATH,
     )
-    resp = token_manager.get_token()
-    if resp is None:
+    try:
+        token_manager.get_token()
+    except AuthRevokedError:
         return None
+    except TokenRefreshError as e:
+        print_error(str(e))
+        return False
     return token_manager
 
 
-def main(interface):
-    env = get_valid_env()
+def prepare(interface: str) -> TokenManager | None:
+    for attempt in range(2):
+        env = get_valid_env()
+        if env is not None:
+            print_info("Validating refresh token...")
+            token_manager = init_token_manager(env)
+            if isinstance(token_manager, TokenManager):
+                return token_manager
+            if token_manager is False:
+                return None
+            print_warning("Invalid refresh token.")
+        else:
+            print_warning("Missing or invalid .env file.")
 
-    token_manager = None
-    if not env:
-        print_warning("Missing or invalid .env file. Running initial setup...")
-        InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
-        main(interface)
-        return
+        if attempt == 0:
+            print_warning("Running initial setup...")
+            InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
+        else:
+            print_error("Initial setup did not produce valid credentials.")
+    return None
 
-    token_manager = init_token_manager(env)
 
-    print_info("Validating refresh token...")
-    if token_manager == None:
-        print_warning("Invalid refresh token. Running initial setup...")
-        InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
-        main(interface)
+def main(interface: str | None = None):
+    interface = interface or detect_wifi_interface()
+    print_info(f"Using Wi-Fi interface: {interface}")
+
+    token_manager = prepare(interface)
+    if token_manager is None:
         return
 
     cam_thread = threading.Thread(target=run_camera, args=(token_manager,), daemon=True)
@@ -74,4 +109,10 @@ def main(interface):
 
 
 if __name__ == "__main__":
-    main("wlp1s0")
+    if "--setup" in sys.argv[1:]:
+        interface = detect_wifi_interface()
+        print_info(f"Using Wi-Fi interface: {interface}")
+        print_info("Re-entering BLE provisioning mode (Bluetooth will be powered off again afterwards).")
+        InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
+    else:
+        main()
