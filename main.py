@@ -1,6 +1,8 @@
+import os
 import subprocess
 import sys
 import threading
+from time import sleep
 
 from dotenv import dotenv_values
 
@@ -13,9 +15,42 @@ REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
 
 
 def run_camera(token_manager: TokenManager):
-    # run ffmpeg command
     print_info("Starting camera stream...")
-    pass
+    shm_dir = "/dev/shm/aeroeye"
+    os.makedirs(shm_dir, exist_ok=True)
+    frame_path = os.path.join(shm_dir, "latest_frame.jpg")
+
+    cmd = [
+        "ffmpeg",
+        "-f", "v4l2",
+        "-input_format", "mjpeg",
+        "-video_size", "1280x720",
+        "-framerate", "30",
+        "-i", "/dev/video0",
+        "-filter_complex",
+        (
+            "[0:v]split=2[v_webrtc][v_ai];"
+            "[v_webrtc]v360=flat:equirect:ih_fov=120:iv_fov=85:w=1920:h=960:interp=linear,format=yuv420p[out_webrtc];"
+            "[v_ai]fps=1,format=yuv420p[out_ai]"
+        ),
+        "-map", "[out_webrtc]",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
+        "-b:v", "2500k",
+        "-f", "rtsp",
+        "rtsp://localhost:8554/cam360",
+        "-map", "[out_ai]",
+        "-q:v", "3",
+        "-update", "1",
+        "-y", frame_path,
+    ]
+
+    subprocess.run(cmd, check=False)
+
+def run_mediamtx():
+    print_info("Starting MediaMTX server...")
+    subprocess.run(["mediamtx"], check=False)
 
 
 def run_AI(token_manager: TokenManager):
@@ -98,21 +133,19 @@ def main(interface: str | None = None):
     if token_manager is None:
         return
 
+    mediamtx_thread = threading.Thread(target=run_mediamtx, daemon=True)
+    sleep(1)
     cam_thread = threading.Thread(target=run_camera, args=(token_manager,), daemon=True)
     ai_thread = threading.Thread(target=run_AI, args=(token_manager,), daemon=True)
 
+    mediamtx_thread.start()
     cam_thread.start()
     ai_thread.start()
 
+    mediamtx_thread.join()
     cam_thread.join()
     ai_thread.join()
 
 
 if __name__ == "__main__":
-    if "--setup" in sys.argv[1:]:
-        interface = detect_wifi_interface()
-        print_info(f"Using Wi-Fi interface: {interface}")
-        print_info("Re-entering BLE provisioning mode (Bluetooth will be powered off again afterwards).")
-        InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
-    else:
-        main()
+    main()

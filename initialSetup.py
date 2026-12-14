@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import shutil
 import subprocess
 import threading
@@ -11,8 +10,8 @@ from bless import (
     GATTAttributePermissions,
     GATTCharacteristicProperties,
 )
-from dotenv import set_key
 
+from tokenManager import TokenManager
 from tools import print_error, print_info, print_warning
 
 SERVICE_UUID = "A07498CA-AD5B-474E-940D-16F1FBE7E8CD"
@@ -70,31 +69,6 @@ class InitialSetup:
             self._run_quiet("bluetoothctl", "power", "off")
         if shutil.which("rfkill"):
             self._run_quiet("rfkill", "block", "bluetooth")
-
-    def _save_env(self, data: dict):
-        # .env only holds the API URL and refresh token. The access token stays
-        # in memory and Wi-Fi credentials are stored by NetworkManager.
-        api_url = str(data.get("u") or "").strip()
-        refresh_token = str(data.get("r") or "").strip()
-
-        fields = {
-            "API_URL": api_url,
-            "REFRESH_TOKEN": refresh_token,
-        }
-
-        tmp_path = f"{self.dotenv_path}.tmp"
-        try:
-            # set_key handles quoting so values containing '#', spaces or
-            # quotes survive a dotenv round-trip.
-            with open(tmp_path, "w", encoding="utf-8"):
-                pass
-            for key, value in fields.items():
-                set_key(tmp_path, key, value, quote_mode="always")
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.dotenv_path)
-        finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
 
     def _connect_wifi(self, wifi_ssid: str, wifi_password: str) -> bool:
         print_info(f"Connecting to Wi-Fi '{wifi_ssid}'...")
@@ -230,9 +204,23 @@ class InitialSetup:
                 self._publish("error:wifi")
                 return
 
-            # Only credentials go to .env; the Wi-Fi connection itself was
-            # already created by nmcli/NetworkManager.
-            self._save_env(data)
+            self._publish("token:checking")
+            token_manager = TokenManager(
+                api_url=api_url,
+                refresh_token=refresh_token,
+                env_path=self.dotenv_path,
+            )
+            try:
+                token_manager.get_token()
+            except Exception as e:
+                print_warning(f"Token refresh error: {e}")
+                self._publish("error:token")
+                return
+
+            # Initial provisioning: always record the verified credentials.
+            # If the server rotated the refresh token, this writes the new one.
+            token_manager.persist()
+
             self._publish("ok")
             self._done_event.set()
         except Exception as e:

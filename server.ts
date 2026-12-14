@@ -11,7 +11,7 @@ Bun.serve({
         const incomingToken = body?.refresh_token;
 
         if (!incomingToken || !validRefreshTokens.has(incomingToken)) {
-          console.log(`[401] Rejected refresh token: ${incomingToken}`);
+          console.log(`[401] Rejected refresh token: "${incomingToken}"`);
           return Response.json({ error: "Invalid or revoked refresh token" }, { status: 401 });
         }
 

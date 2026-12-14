@@ -15,16 +15,27 @@ class TokenRefreshError(Exception):
 
 
 class TokenManager:
-    def __init__(self, api_url: str, refresh_token: str, env_path: str = ".env"):
+    def __init__(
+        self,
+        api_url: str,
+        refresh_token: str,
+        env_path: str | None = ".env",
+    ):
         self.api_url = api_url
-        self.refresh_token = refresh_token
-        self.env_path = env_path
-        self.access_token: str | None = None
-        self.expires_at_monotonic = 0.0
+        self._refresh_token = refresh_token
+        # None means "keep the token in memory only" (no .env to write to).
+        self.env_path = str(env_path) if env_path else None
+        self._access_token: str | None = None
+        self._expires_at_monotonic = 0.0
         self._lock = threading.Lock()
 
+    @property
+    def refresh_token(self) -> str:
+        """The current refresh token, including any server rotation."""
+        return self._refresh_token
+
     def _needs_refresh(self) -> bool:
-        return not self.access_token or time.monotonic() >= (self.expires_at_monotonic - 60)
+        return not self._access_token or time.monotonic() >= (self._expires_at_monotonic - 60)
 
     def get_token(self) -> str:
         if self._needs_refresh():
@@ -35,9 +46,9 @@ class TokenManager:
                 raise TokenRefreshError(
                     "Could not refresh the access token (network or server error)."
                 )
-        if self.access_token is None:
+        if self._access_token is None:
             raise AuthRevokedError("No valid access token available.")
-        return self.access_token
+        return self._access_token
 
     def rotate(self):
         with self._lock:
@@ -52,7 +63,7 @@ class TokenManager:
             try:
                 resp = requests.post(
                     f"{self.api_url}/auth/refresh",
-                    json={"refresh_token": self.refresh_token},
+                    json={"refresh_token": self._refresh_token},
                     timeout=10,
                 )
                 if resp.status_code in (401, 403):
@@ -65,22 +76,22 @@ class TokenManager:
                 if not access_token:
                     print_error("Refresh response is missing 'access_token'.")
                     return None
-                self.access_token = access_token
+                self._access_token = access_token
 
                 new_refresh = data.get("refresh_token")
                 refresh_changed = (
                     isinstance(new_refresh, str)
                     and bool(new_refresh)
-                    and new_refresh != self.refresh_token
+                    and new_refresh != self._refresh_token
                 )
                 if refresh_changed:
-                    self.refresh_token = new_refresh
+                    self._refresh_token = new_refresh
 
                 try:
                     expires_in = int(data.get("expires_in", 900) or 900)
                 except (TypeError, ValueError):
                     expires_in = 900
-                self.expires_at_monotonic = time.monotonic() + expires_in
+                self._expires_at_monotonic = time.monotonic() + expires_in
 
                 # .env is only rewritten when the refresh token actually changes.
                 if refresh_changed:
@@ -102,18 +113,31 @@ class TokenManager:
                 )
                 time.sleep(sleep_for)
 
+    def persist(self):
+        """Write API_URL and the current REFRESH_TOKEN to ``env_path``.
+
+        Used once after initial BLE provisioning so the freshly received (and
+        possibly rotated) credentials survive a reboot. Routine rotation goes
+        through ``_persist`` and only writes when the refresh token changed.
+        """
+        self._persist()
+
     def _persist(self):
         """Persist only API_URL and REFRESH_TOKEN.
 
         The access token lives in memory and Wi-Fi credentials live in
         NetworkManager. This is called only when the refresh token changes.
         """
+        if not self.env_path:
+            # Nothing configured to write to (e.g. in-memory-only manager).
+            return
+
         tmp_path = f"{self.env_path}.tmp"
         try:
             with open(tmp_path, "w", encoding="utf-8"):
                 pass
             set_key(tmp_path, "API_URL", self.api_url, quote_mode="always")
-            set_key(tmp_path, "REFRESH_TOKEN", self.refresh_token, quote_mode="always")
+            set_key(tmp_path, "REFRESH_TOKEN", self._refresh_token, quote_mode="always")
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, self.env_path)
         except Exception as e:
