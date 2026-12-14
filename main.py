@@ -53,7 +53,7 @@ def run_mediamtx():
     subprocess.run(["mediamtx"], check=False)
 
 
-def run_AI(token_manager: TokenManager):
+def run_detection(token_manager: TokenManager):
     print_info("Starting AI processing...")
     pass
 
@@ -136,15 +136,15 @@ def main(interface: str | None = None):
     mediamtx_thread = threading.Thread(target=run_mediamtx, daemon=True)
     sleep(1)
     cam_thread = threading.Thread(target=run_camera, args=(token_manager,), daemon=True)
-    ai_thread = threading.Thread(target=run_AI, args=(token_manager,), daemon=True)
+    detection_thread = threading.Thread(target=run_detection, args=(token_manager,), daemon=True)
 
     mediamtx_thread.start()
     cam_thread.start()
-    ai_thread.start()
+    detection_thread.start()
 
     mediamtx_thread.join()
     cam_thread.join()
-    ai_thread.join()
+    detection_thread.join()
 
 
 if __name__ == "__main__":
