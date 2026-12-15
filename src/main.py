@@ -8,7 +8,7 @@ from time import sleep
 from dotenv import dotenv_values
 
 from initialSetup import InitialSetup
-from tokenManager import AuthRevokedError, TokenManager, TokenRefreshError
+from tokenManager import AuthRevokedError, TokenManager
 from sensorManager import SensorManager
 from detectionManager import DetectionManager
 from tools import print_error, print_info, print_warning

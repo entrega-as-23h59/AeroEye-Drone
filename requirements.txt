@@ -2,6 +2,9 @@ python-dotenv
 requests
 bless
 adafruit-circuitpython-dht
-gpiozero
+# Python 3.13+ on Raspberry Pi: lgpio has no wheels, Adafruit publishes a
+# drop-in replacement that provides the same `lgpio` module.
+adafruit-lgpio>=0.2.2.0; python_version >= "3.13"
+gpiozero>=2.0.1.post3
 pillow
 pyzbar
