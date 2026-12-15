@@ -9,11 +9,6 @@ from tools import print_warning, print_error
 class AuthRevokedError(Exception):
     """Raised when the backend rejects the refresh token (401/403)."""
 
-
-class TokenRefreshError(Exception):
-    """Raised when the token could not be refreshed (network/server error)."""
-
-
 class TokenManager:
     def __init__(
         self,
@@ -35,19 +30,17 @@ class TokenManager:
         return self._refresh_token
 
     def _needs_refresh(self) -> bool:
-        return not self._access_token or time.monotonic() >= (self._expires_at_monotonic - 60)
+        return not self._access_token or time.monotonic() >= (self._expires_at_monotonic - 120)
 
-    def get_token(self) -> str:
+    def get_token(self) -> str | None:
         if self._needs_refresh():
             result = self.rotate()
             if result is False:
                 raise AuthRevokedError("Refresh token rejected by server.")
             if self._needs_refresh():
-                raise TokenRefreshError(
-                    "Could not refresh the access token (network or server error)."
-                )
+                return None
         if self._access_token is None:
-            raise AuthRevokedError("No valid access token available.")
+            return None
         return self._access_token
 
     def rotate(self):

@@ -3,3 +3,5 @@ requests
 bless
 adafruit-circuitpython-dht
 gpiozero
+pillow
+pyzbar

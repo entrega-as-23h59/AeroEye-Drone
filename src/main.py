@@ -72,7 +72,7 @@ def run_mediamtx():
 def run_detection(token_manager: TokenManager):
     print_info("Starting AI processing...")
     sensor_manager = SensorManager()
-    detector_manager = DetectionManager(sensor_manager=sensor_manager, model_path="model.tflite", time_between_calls=1.0)
+    detector_manager = DetectionManager(sensor_manager=sensor_manager, token_manager=token_manager, model_path="model.tflite", time_between_calls=1.0)
 
     detector_manager.start_main_loop()
 
@@ -124,8 +124,7 @@ def init_token_manager(env: dict[str, str]) -> TokenManager | None | bool:
         token_manager.get_token()
     except AuthRevokedError:
         return None
-    except TokenRefreshError as e:
-        print_error(str(e))
+    except:
         return False
     return token_manager
 
