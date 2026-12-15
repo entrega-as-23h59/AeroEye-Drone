@@ -12,6 +12,7 @@ from bless import (
 )
 
 from tokenManager import TokenManager
+from sensorManager import SensorManager
 from tools import print_error, print_info, print_warning
 
 SERVICE_UUID = "A07498CA-AD5B-474E-940D-16F1FBE7E8CD"
@@ -204,7 +205,7 @@ class InitialSetup:
                 self._publish("error:wifi")
                 return
 
-            self._publish("token:checking")
+            self._publish("checking:token")
             token_manager = TokenManager(
                 api_url=api_url,
                 refresh_token=refresh_token,
@@ -217,9 +218,21 @@ class InitialSetup:
                 self._publish("error:token")
                 return
 
-            # Initial provisioning: always record the verified credentials.
-            # If the server rotated the refresh token, this writes the new one.
             token_manager.persist()
+
+            self._publish("checking:sensors")
+            sensor_manager = SensorManager()
+            temp = sensor_manager.get_temperature(2)
+            sound = sensor_manager.get_sound(2)
+            photo = sensor_manager.get_photo()
+
+            if photo is None:
+                photo = 0
+            else:
+                photo = 1
+
+            self._publish(f"sensors:{temp};{sound};{photo}")
+
 
             self._publish("ok")
             self._done_event.set()
