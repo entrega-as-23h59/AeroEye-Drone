@@ -2,15 +2,18 @@ import os
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from time import sleep
 
 from dotenv import dotenv_values
 
 from initialSetup import InitialSetup
 from tokenManager import AuthRevokedError, TokenManager, TokenRefreshError
+from sensorManager import SensorManager
+from detectionManager import DetectionManager
 from tools import print_error, print_info, print_warning
 
-DOTENV_PATH = "../.env"
+DOTENV_PATH = str(Path(__file__).resolve().parent.parent / ".env")
 REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
 
 
@@ -68,6 +71,11 @@ def run_mediamtx():
 
 def run_detection(token_manager: TokenManager):
     print_info("Starting AI processing...")
+    sensor_manager = SensorManager()
+    detector_manager = DetectionManager(sensor_manager=sensor_manager, model_path="model.tflite", time_between_calls=1.0)
+
+    detector_manager.start_main_loop()
+
     pass
 
 

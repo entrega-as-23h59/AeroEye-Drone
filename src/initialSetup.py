@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 
 from bless import (
     BlessGATTCharacteristic,
@@ -52,13 +53,34 @@ class InitialSetup:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    def _bluetooth_powered(self) -> bool:
+        if not shutil.which("bluetoothctl"):
+            return True
+        try:
+            result = subprocess.run(
+                ["bluetoothctl", "show"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return "Powered: yes" in (result.stdout or "")
+
     def _prepare_bluetooth(self):
         # Must run at the start of every provisioning session: cleanup powers
         # the adapter down, so re-enable it here if setup is needed again.
         if shutil.which("rfkill"):
             self._run_quiet("rfkill", "unblock", "bluetooth")
         if shutil.which("bluetoothctl"):
-            self._run_quiet("bluetoothctl", "power", "on")
+            # BlueZ can take a few seconds to bring the adapter back after
+            # rfkill/power-off; wait until it reports Powered: yes before
+            # starting the BLE server/advertisement.
+            for _ in range(10):
+                self._run_quiet("bluetoothctl", "power", "on")
+                if self._bluetooth_powered():
+                    break
+                time.sleep(0.5)
             self._run_quiet("bluetoothctl", "discoverable", "on")
             self._run_quiet("bluetoothctl", "pairable", "on")
 
@@ -226,6 +248,9 @@ class InitialSetup:
             sound = sensor_manager.get_sound(2)
             photo = sensor_manager.get_photo()
 
+            if sound is not None:
+                sound = sound.get("db", 0)
+
             if photo is None:
                 photo = 0
             else:
@@ -272,7 +297,23 @@ class InitialSetup:
             )
             self._status_char = server.get_characteristic(STATUS_UUID)
 
-            await server.start()
+            try:
+                await server.start()
+            except Exception as e:
+                print_error(f"Could not start BLE advertising: {e}")
+                if "register advertisement" in str(e).lower():
+                    print_error(
+                        "Bluetooth adapter could not register an advertisement. "
+                        "Test manually with `bluetoothctl` (`power on`, `advertise on`). "
+                        "Raspberry Pi OS Trixie kernels before 6.18.36 (with BlueZ 5.82) "
+                        "have a known BLE advertising bug: run "
+                        "`sudo apt update && sudo apt full-upgrade -y` and reboot."
+                    )
+                else:
+                    print_error(
+                        "Check `bluetoothctl show` and `rfkill list bluetooth`."
+                    )
+                return
             started = True
             print_info(f"BLE pairing mode active! Advertising as '{self.device_name}'...")
 
