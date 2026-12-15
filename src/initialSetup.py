@@ -240,7 +240,9 @@ class InitialSetup:
                 self._publish("error:token")
                 return
 
-            token_manager.persist()
+            if not token_manager.persist():
+                self._publish("error:persist")
+                return
 
             self._publish("checking:sensors")
             sensor_manager = SensorManager()

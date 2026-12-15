@@ -375,8 +375,16 @@
                         "success"
                     );
                 } else {
+                    const code = result.replace(/^error:/, "");
+                    const detail = {
+                        persist: "the device could not write the .env file (check folder permissions)",
+                        token: "the server rejected the refresh token",
+                        wifi: "could not connect to the Wi-Fi network (check SSID/password)",
+                        "frame-too-large": "the payload was too large",
+                        "bad-frame": "the device received a malformed frame"
+                    }[code];
                     setStatus(
-                        "Provisioning failed: " + result.replace(/^error:/, ""),
+                        "Provisioning failed: " + (detail || code),
                         "error"
                     );
                 }

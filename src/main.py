@@ -81,6 +81,12 @@ def run_detection(token_manager: TokenManager):
 
 def get_valid_env() -> dict[str, str] | None:
     print_info("Validating .env file...")
+    if os.path.isdir(DOTENV_PATH):
+        print_error(
+            f"{DOTENV_PATH} is a directory, not a file. "
+            f"Move it away (e.g. `mv {DOTENV_PATH} {DOTENV_PATH}.bak`) and re-run setup."
+        )
+        return None
     vals = dotenv_values(DOTENV_PATH)
     for key in REQUIRED_KEYS:
         value = vals.get(key)

@@ -113,26 +113,43 @@ class TokenManager:
                 )
                 time.sleep(sleep_for)
 
-    def persist(self):
+    def persist(self) -> bool:
         """Write API_URL and the current REFRESH_TOKEN to ``env_path``.
 
         Used once after initial BLE provisioning so the freshly received (and
         possibly rotated) credentials survive a reboot. Routine rotation goes
         through ``_persist`` and only writes when the refresh token changed.
+        Returns True when the file was written.
         """
-        self._persist()
+        return self._persist()
 
-    def _persist(self):
+    def _persist(self) -> bool:
         """Persist only API_URL and REFRESH_TOKEN.
 
         The access token lives in memory and Wi-Fi credentials live in
         NetworkManager. This is called only when the refresh token changes.
+        Returns True when the file was written.
         """
         if not self.env_path:
             # Nothing configured to write to (e.g. in-memory-only manager).
-            return
+            return False
+
+        if os.path.isdir(self.env_path):
+            print_error(
+                f"Cannot persist token: {self.env_path} is a directory, not a file. "
+                f"Move it away (e.g. `mv {self.env_path} {self.env_path}.bak`) "
+                "so provisioning can create the .env file."
+            )
+            return False
 
         tmp_path = f"{self.env_path}.tmp"
+        if os.path.isdir(tmp_path):
+            print_error(
+                f"Cannot persist token: {tmp_path} is a directory, not a file. "
+                f"Move it away (e.g. `mv {tmp_path} {tmp_path}.bak`) and retry."
+            )
+            return False
+
         try:
             with open(tmp_path, "w", encoding="utf-8"):
                 pass
@@ -140,8 +157,13 @@ class TokenManager:
             set_key(tmp_path, "REFRESH_TOKEN", self._refresh_token, quote_mode="always")
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, self.env_path)
+            return True
         except Exception as e:
             print_error(f"Could not persist rotated token to {self.env_path}: {e}")
+            return False
         finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            try:
+                if os.path.isfile(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
