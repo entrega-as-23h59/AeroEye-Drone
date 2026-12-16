@@ -25,31 +25,27 @@ class DetectedType(Enum):
 
 class DetectionManager:
     def __init__(
-        self,
-        sensor_manager: SensorManager,
-        token_manager: TokenManager | None,
-        model_path: str,
-        time_between_calls: float = 1.0,
-        photo_path: str | None = "/dev/shm/aeroeye/latest_frame.jpg",
-        enable_ai: bool = False,
-        enable_backend: bool = False,
+            self,
+            sensor_manager: SensorManager,
+            token_manager: TokenManager | None,
+            model_path: str,
+            time_between_calls: float = 1.0,
+            photo_path: str | None = "/dev/shm/aeroeye/latest_frame.jpg",
     ):
         self.model_path = model_path
         self.time_between_calls = time_between_calls
         self.photo_path = photo_path
         self.sensor_manager = sensor_manager
         self.token_manager = token_manager
-        self.enable_ai = enable_ai
-        self.enable_backend = enable_backend
         self._anomalies_cell = []
         self._min_confidence = 0.8
         self._pending_data_json = "./pending_data.json"
         self._lock = threading.RLock()
 
         print_info(
-            f"DetectionManager ready: AI={'on' if enable_ai else 'off'}, "
-            f"backend={'on' if enable_backend else 'off'}, "
-            f"photo={photo_path}"
+            f"DetectionManager initialized with model_path='{self.model_path}', "
+            f"time_between_calls={self.time_between_calls:.1f}s, "
+            f"photo_path='{self.photo_path}', "
         )
 
     def start_main_loop(self):
@@ -60,8 +56,10 @@ class DetectionManager:
 
             qr = self._read_qr_code()
 
-            # Keep exercising AI/sensors even without a QR code so the pipeline
-            # can be tested locally. Telemetry is only sent when a QR exists.
+            if qr is None:
+                self._check_pending_data()
+                continue
+
             ai_res = self.get_ai_results()
 
             visual_anomalies = None
@@ -70,32 +68,19 @@ class DetectionManager:
 
             sensor_data = self._get_sensors_data()
 
-            if self.enable_backend:
-                self._check_pending_data()
-
-            if qr is None:
-                print_warning("No QR code detected; telemetry will not be sent.")
-                if not self.enable_backend:
-                    # Still show what would have been sent.
-                    self._send_data(None, visual_anomalies, sensor_data)
-                continue
-
+            self._check_pending_data()
             self._send_data(qr, visual_anomalies, sensor_data)
 
     def get_ai_results(self) -> list[dict] | None:
         """
         Returns a list of dictionaries with the AI detection results.
         """
-        if not self.enable_ai:
-            print_info("AI disabled; skipping visual detection.")
-            return None
 
         if self.photo_path is None:
-            print_warning("AI enabled but no photo_path is configured.")
+            print_warning("No photo_path is configured.")
             return None
 
         # TODO: run the TFLite model on self.photo_path.
-        print_warning("AI model is not implemented yet; using sample results.")
 
         # example return
         results = [
@@ -181,13 +166,13 @@ class DetectionManager:
         print_info(f"QR code detected: {codes[0]}")
         return codes[0]
 
-    def _build_payload(
-        self,
-        qr: str | None,
-        visual_anomalies: list[DetectedType] | None,
-        sensor_data: dict,
-    ) -> dict:
-        return {
+    def _send_data(
+            self,
+            qr: str | None,
+            visual_anomalies: list[DetectedType] | None,
+            sensor_data: dict,
+    ) -> dict | None:
+        payload = {
             "qr": qr,
             "visual_anomalies": (
                 [item.value for item in visual_anomalies] if visual_anomalies else []
@@ -195,20 +180,10 @@ class DetectionManager:
             "sensor_data": sensor_data,
         }
 
-    def _send_data(
-        self,
-        qr: str | None,
-        visual_anomalies: list[DetectedType] | None,
-        sensor_data: dict,
-    ) -> dict | None:
-        payload = self._build_payload(qr, visual_anomalies, sensor_data)
-
-        if not self.enable_backend:
-            print_info(
-                "Backend disabled; telemetry payload:\n"
-                + json.dumps(payload, indent=2, ensure_ascii=False)
-            )
-            return None
+        print_info(
+            "Backend payload:\n"
+            + json.dumps(payload, indent=2, ensure_ascii=False)
+        )
 
         if self.token_manager is None:
             print_error("Backend enabled but no TokenManager is available.")
@@ -241,9 +216,6 @@ class DetectionManager:
             return None
 
     def _check_pending_data(self):
-        if not self.enable_backend:
-            return
-
         with self._lock:
             try:
                 with open(self._pending_data_json, "r") as f:

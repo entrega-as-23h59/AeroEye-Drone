@@ -16,15 +16,6 @@ from tools import print_error, print_info, print_warning
 DOTENV_PATH = str(Path(__file__).resolve().parent.parent / ".env")
 REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
 
-# Local test mode: AI and backend are still under development, so both are
-# disabled unless explicitly enabled. Use:
-#   AEROEYE_ENABLE_AI=1 AEROEYE_ENABLE_BACKEND=1 .venv/bin/python src/main.py
-# To run the camera/sensors without any .env or auth backend:
-#   AEROEYE_SKIP_AUTH=1 .venv/bin/python src/main.py
-ENABLE_AI = os.getenv("AEROEYE_ENABLE_AI", "0") == "1"
-ENABLE_BACKEND = os.getenv("AEROEYE_ENABLE_BACKEND", "0") == "1"
-SKIP_AUTH = os.getenv("AEROEYE_SKIP_AUTH", "0") == "1"
-
 
 def run_camera(token_manager: TokenManager | None):
     print_info("Starting camera stream...")
@@ -92,18 +83,7 @@ def run_mediamtx():
 
 
 def run_detection(token_manager: TokenManager | None):
-    backend_enabled = ENABLE_BACKEND and token_manager is not None
-
     print_info("Starting sensor/detection loop...")
-    print_info(
-        f"AI: {'enabled' if ENABLE_AI else 'disabled (local test mode)'} | "
-        f"Backend: {'enabled' if backend_enabled else 'disabled (local test mode)'}"
-    )
-    print_info(
-        "Set AEROEYE_ENABLE_AI=1 and/or AEROEYE_ENABLE_BACKEND=1 to enable them."
-    )
-    if ENABLE_BACKEND and not backend_enabled:
-        print_warning("Backend was requested but auth is disabled; telemetry is off.")
 
     sensor_manager = SensorManager()
     detector_manager = DetectionManager(
@@ -111,8 +91,6 @@ def run_detection(token_manager: TokenManager | None):
         token_manager=token_manager,
         model_path="model.tflite",
         time_between_calls=1.0,
-        enable_ai=ENABLE_AI,
-        enable_backend=backend_enabled,
     )
 
     detector_manager.start_main_loop()
@@ -196,15 +174,9 @@ def main(interface: str | None = None):
     interface = interface or detect_wifi_interface()
     print_info(f"Using Wi-Fi interface: {interface}")
 
-    if SKIP_AUTH:
-        print_warning(
-            "AEROEYE_SKIP_AUTH=1: skipping .env/token validation (local test mode)."
-        )
-        token_manager = None
-    else:
-        token_manager = prepare(interface)
-        if token_manager is None:
-            return
+    token_manager = prepare(interface)
+    if token_manager is None:
+        return
 
     mediamtx_thread = threading.Thread(target=run_mediamtx, daemon=True)
     sleep(1)
