@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import uuid
 from enum import Enum
 from time import sleep
 
@@ -62,6 +63,20 @@ class DetectionManager:
                 self._check_pending_data()
                 continue
 
+            img_path = None
+            if self.photo_path:
+                try:
+                    image_dir = "./pending_images"
+                    os.makedirs(image_dir, exist_ok=True)
+                    img_path = os.path.abspath(
+                        os.path.join(image_dir, f"{uuid.uuid4().hex}.jpg")
+                    )
+                    with Image.open(self.photo_path) as img:
+                        img.convert("RGB").save(img_path, format="JPEG")
+                except OSError as e:
+                    print_error(f"Could not save image for telemetry: {e}")
+                    img_path = None
+
             ai_res = self.get_ai_results()
 
             confirmed_visual_anomalies = []
@@ -74,7 +89,7 @@ class DetectionManager:
 
             self._check_pending_data()
 
-            self._send_data(qr, confirmed_visual_anomalies, sensor_data)
+            self._send_data(qr, confirmed_visual_anomalies, sensor_data, img_path)
 
     def get_ai_results(self) -> list[dict] | None:
         """
@@ -176,6 +191,7 @@ class DetectionManager:
             qr: str | None,
             visual_anomalies: list[DetectedType] | None,
             sensor_data: dict,
+            img_path: str | None = None
     ) -> dict | None:
         payload = {
             "qr": qr,
@@ -184,6 +200,7 @@ class DetectionManager:
             ),
             "sensor_data": sensor_data,
         }
+        pending_data = {**payload, "image_path": img_path}
 
         print_info(
             "Backend payload:\n"
@@ -201,7 +218,7 @@ class DetectionManager:
             token = self.token_manager.get_token()
         except Exception as e:
             print_error(f"Could not get an access token: {e}")
-            self._store_pending_data(payload)
+            self._store_pending_data(pending_data)
             return None
 
         headers = {
@@ -211,13 +228,46 @@ class DetectionManager:
         }
 
         try:
-            response = requests.post(url, json=payload, headers=headers, timeout=10)
+            if img_path:
+                with open(img_path, "rb") as image_file:
+                    response = requests.post(
+                        url,
+                        data={
+                            "qr": qr or "",
+                            "visual_anomalies": json.dumps(
+                                payload["visual_anomalies"]
+                            ),
+                            "sensor_data": json.dumps(sensor_data),
+                        },
+                        files={
+                            "image": (
+                                os.path.basename(img_path),
+                                image_file,
+                                "image/jpeg",
+                            )
+                        },
+                        headers={
+                            key: value
+                            for key, value in headers.items()
+                            if key.lower() != "content-type"
+                        },
+                        timeout=10,
+                    )
+            else:
+                response = requests.post(
+                    url, json=payload, headers=headers, timeout=10
+                )
             response.raise_for_status()
             print_info(f"Telemetry sent successfully (HTTP {response.status_code}).")
-            return response.json() if response.content else None
-        except requests.RequestException as e:
+            if img_path:
+                try:
+                    os.remove(img_path)
+                except FileNotFoundError:
+                    pass
+            return response.json() if response.content else {}
+        except (requests.RequestException, OSError) as e:
             print_warning(f"Failed to send data to server: {e}. Storing data locally.")
-            self._store_pending_data(payload)
+            self._store_pending_data(pending_data)
             return None
 
     def _check_pending_data(self):
@@ -239,8 +289,11 @@ class DetectionManager:
                     DetectedType(item) for item in data.get("visual_anomalies", [])
                 ]
                 sensor_data = data.get("sensor_data", {})
+                img_path = data.get("image_path")
 
-                response = self._send_data(qr, visual_anomalies, sensor_data)
+                response = self._send_data(
+                    qr, visual_anomalies, sensor_data, img_path
+                )
 
                 if response is not None:
                     pending_data.remove(data)
