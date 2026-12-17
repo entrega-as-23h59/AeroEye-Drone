@@ -196,31 +196,38 @@ class DetectionManager:
             qr: int | None,
             visual_anomalies: list[DetectedType] | None,
             sensor_data: dict,
-            img_path: str | None = None
+            img_path: str | None = None,
+            payload_override: dict | None = None,
+            save_on_failure: bool = True,
     ) -> dict | None:
-        if qr is None:
-            return None
+        if payload_override is None:
+            if qr is None:
+                return None
 
-        anomalies = visual_anomalies or []
-        if anomalies and not img_path:
-            print_warning(
-                "Confirmed visual anomalies have no image; sending telemetry "
-                "without detections."
-            )
-            anomalies = []
+            anomalies = visual_anomalies or []
+            if anomalies and not img_path:
+                print_warning(
+                    "Confirmed visual anomalies have no image; sending telemetry "
+                    "without detections."
+                )
+                anomalies = []
 
-        payload = {
-            "machine_id": qr,
-            "registered_noise": sensor_data.get("noise", -1),
-            "registered_temperature": sensor_data.get("temperature", -1),
-            "battery_level": random.randint(20, 100),
-            "recorded_at": datetime.now().isoformat(),
-            "detections": (
-                [{"type": anomaly.value} for anomaly in anomalies]
-                if anomalies
-                else None
-            ),
-        }
+            payload = {
+                "machine_id": qr,
+                "registered_noise": sensor_data.get("noise", -1),
+                "registered_temperature": sensor_data.get("temperature", -1),
+                "battery_level": random.randint(20, 100),
+                "recorded_at": datetime.now().isoformat(),
+                "detections": (
+                    [{"type": anomaly.value} for anomaly in anomalies]
+                    if anomalies
+                    else None
+                ),
+            }
+        else:
+            payload = payload_override
+
+        detections = payload.get("detections") or []
         pending_data = {**payload, "image_path": img_path}
 
         print_info(
@@ -243,7 +250,8 @@ class DetectionManager:
             token = '5|oIwR9FAhrJTZBHejOss0X6AoDIVLC1dsIsbO1xQlbcfab4d1'
         except Exception as e:
             print_error(f"Could not get an access token: {e}")
-            self._store_pending_data(pending_data)
+            if save_on_failure:
+                self._store_pending_data(pending_data)
             return None
 
         headers = {
@@ -253,19 +261,23 @@ class DetectionManager:
         }
 
         try:
-            if anomalies:
+            if detections and not img_path:
+                print_error(
+                    "Cannot retry telemetry with detections because its image "
+                    "file is unavailable."
+                )
+                return None
+
+            if detections:
                 with open(img_path, "rb") as image_file:
                     image_bytes = image_file.read()
                 form_data = {
-                    "machine_id": str(payload["machine_id"]),
-                    "registered_noise": json.dumps(payload["registered_noise"]),
-                    "registered_temperature": json.dumps(
-                        payload["registered_temperature"]
-                    ),
-                    "battery_level": str(payload["battery_level"]),
+                    key: str(value)
+                    for key, value in payload.items()
+                    if key != "detections" and value is not None
                 }
                 files = []
-                for index, detection in enumerate(payload["detections"]):
+                for index, detection in enumerate(detections):
                     form_data[f"detections[{index}][type]"] = detection["type"]
                     files.append(
                         (
@@ -303,8 +315,16 @@ class DetectionManager:
                     pass
             return response.json() if response.content else {}
         except (requests.RequestException, OSError) as e:
-            print_warning(f"Failed to send data to server: {e}. Storing data locally.")
-            self._store_pending_data(pending_data)
+            if isinstance(e, requests.RequestException) and e.response is not None:
+                print_warning(
+                    f"Failed to send data to server: {e}. "
+                    f"Response: {e.response.text}"
+                )
+            else:
+                print_warning(f"Failed to send data to server: {e}.")
+            if save_on_failure:
+                print_warning("Storing telemetry locally for a later retry.")
+                self._store_pending_data(pending_data)
             return None
 
     def _check_pending_data(self):
@@ -321,26 +341,18 @@ class DetectionManager:
             print_info(f"Retrying {len(pending_data)} pending telemetry item(s)...")
 
             for data in pending_data[:]:
-                qr = data.get("machine_id", data.get("qr"))
-                if "detections" in data:
-                    visual_anomalies = [
-                        DetectedType(item["type"])
-                        for item in data.get("detections") or []
-                    ]
-                    sensor_data = {
-                        "noise": data.get("registered_noise", -1),
-                        "temperature": data.get("registered_temperature", -1),
-                    }
-                else:
-                    visual_anomalies = [
-                        DetectedType(item)
-                        for item in data.get("visual_anomalies", [])
-                    ]
-                    sensor_data = data.get("sensor_data", {})
                 img_path = data.get("image_path")
+                payload = {
+                    key: value for key, value in data.items() if key != "image_path"
+                }
 
                 response = self._send_data(
-                    qr, visual_anomalies, sensor_data, img_path
+                    None,
+                    None,
+                    {},
+                    img_path,
+                    payload_override=payload,
+                    save_on_failure=False,
                 )
 
                 if response is not None:
