@@ -151,9 +151,10 @@ class DetectionManager:
 
     def _get_sensors_data(self):
         print_info("Collecting sensor data...")
+        noise = self.sensor_manager.get_sound(2)
         sensor_data = {
             "temperature": self.sensor_manager.get_temperature(2),
-            "noise": self.sensor_manager.get_sound(2),
+            "noise": noise.get("db", -1) if noise else -1,
         }
         print_info(f"Sensor data: {sensor_data}")
         return sensor_data
