@@ -38,6 +38,8 @@ class DetectionManager:
         self.sensor_manager = sensor_manager
         self.token_manager = token_manager
         self._anomalies_cell = []
+        self._max_anomalies_on_cell = 3
+        self._min_to_detect_on_anomalies_cell = 2
         self._min_confidence = 0.8
         self._pending_data_json = "./pending_data.json"
         self._lock = threading.RLock()
@@ -62,14 +64,17 @@ class DetectionManager:
 
             ai_res = self.get_ai_results()
 
-            visual_anomalies = None
+            confirmed_visual_anomalies = []
             if ai_res is not None:
                 visual_anomalies = self._parse_ai_results(ai_res)
+                if self._add_to_anomalies_cell(visual_anomalies, int(qr.split('_')[-1])):
+                    confirmed_visual_anomalies = visual_anomalies
 
             sensor_data = self._get_sensors_data()
 
             self._check_pending_data()
-            self._send_data(qr, visual_anomalies, sensor_data)
+
+            self._send_data(qr, confirmed_visual_anomalies, sensor_data)
 
     def get_ai_results(self) -> list[dict] | None:
         """
@@ -259,3 +264,46 @@ class DetectionManager:
 
             with open(self._pending_data_json, "w") as f:
                 json.dump(pending_data, f, indent=4)
+
+    def _add_to_anomalies_cell(self, anomalies: list[DetectedType], machine: int):
+        if not anomalies:
+            return False
+
+        anomaly_group = frozenset(anomalies)
+
+        with self._lock:
+            self._anomalies_cell.append([machine, list(anomalies)])
+            if len(self._anomalies_cell) > self._max_anomalies_on_cell:
+                self._anomalies_cell.pop(0)
+
+            print_info(
+                f"Anomalies '{', '.join(anomaly.value for anomaly in anomalies)}' "
+                "added to anomalies cell."
+            )
+
+            anomaly_count = sum(
+                1
+                for cell_machine, cell_anomalies in self._anomalies_cell
+                if cell_machine == machine
+                and frozenset(cell_anomalies) == anomaly_group
+            )
+
+            if anomaly_count >= self._min_to_detect_on_anomalies_cell:
+                anomaly_names = ", ".join(
+                    anomaly.value for anomaly in anomaly_group
+                )
+                print_info(
+                    f"Anomalies '{anomaly_names}' detected {anomaly_count} "
+                    f"times for machine '{machine}' in anomalies cell."
+                )
+                self._anomalies_cell = [
+                    item
+                    for item in self._anomalies_cell
+                    if not (
+                        item[0] == machine
+                        and frozenset(item[1]) == anomaly_group
+                    )
+                ]
+                return True
+
+            return False
