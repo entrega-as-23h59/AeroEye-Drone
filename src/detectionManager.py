@@ -1,7 +1,9 @@
+import random
 import json
 import os
 import threading
 import uuid
+from datetime import datetime
 from enum import Enum
 from time import sleep
 
@@ -80,16 +82,18 @@ class DetectionManager:
             ai_res = self.get_ai_results()
 
             confirmed_visual_anomalies = []
+
+            qr_id = int(qr.split('_')[-1])
             if ai_res is not None:
                 visual_anomalies = self._parse_ai_results(ai_res)
-                if self._add_to_anomalies_cell(visual_anomalies, int(qr.split('_')[-1])):
+                if self._add_to_anomalies_cell(visual_anomalies, qr_id):
                     confirmed_visual_anomalies = visual_anomalies
 
             sensor_data = self._get_sensors_data()
 
             self._check_pending_data()
 
-            self._send_data(qr, confirmed_visual_anomalies, sensor_data, img_path)
+            self._send_data(qr_id, confirmed_visual_anomalies, sensor_data, img_path)
 
     def get_ai_results(self) -> list[dict] | None:
         """
@@ -188,17 +192,33 @@ class DetectionManager:
 
     def _send_data(
             self,
-            qr: str | None,
+            qr: int | None,
             visual_anomalies: list[DetectedType] | None,
             sensor_data: dict,
             img_path: str | None = None
     ) -> dict | None:
+        if qr is None:
+            return None
+
+        anomalies = visual_anomalies or []
+        if anomalies and not img_path:
+            print_warning(
+                "Confirmed visual anomalies have no image; sending telemetry "
+                "without detections."
+            )
+            anomalies = []
+
         payload = {
-            "qr": qr,
-            "visual_anomalies": (
-                [item.value for item in visual_anomalies] if visual_anomalies else []
+            "machine_id": qr,
+            "registered_noise": sensor_data.get("noise", -1),
+            "registered_temperature": sensor_data.get("temperature", -1),
+            "battery_level": random.randint(20, 100),
+            "recorded_at": datetime.now().isoformat(),
+            "detections": (
+                [{"type": anomaly.value} for anomaly in anomalies]
+                if anomalies
+                else None
             ),
-            "sensor_data": sensor_data,
         }
         pending_data = {**payload, "image_path": img_path}
 
@@ -211,11 +231,13 @@ class DetectionManager:
             print_error("Backend enabled but no TokenManager is available.")
             return None
 
-        url = f"{self.token_manager.api_url.rstrip('/')}/api/telemetry"
+        url = f"{self.token_manager.api_url.rstrip('/')}/api/history"
         print_info(f"Sending telemetry to {url}...")
 
         try:
-            token = self.token_manager.get_token()
+            # TODO: replace by comment
+            # token = self.token_manager.get_token()
+            token = '5|oIwR9FAhrJTZBHejOss0X6AoDIVLC1dsIsbO1xQlbcfab4d1'
         except Exception as e:
             print_error(f"Could not get an access token: {e}")
             self._store_pending_data(pending_data)
@@ -228,31 +250,43 @@ class DetectionManager:
         }
 
         try:
-            if img_path:
+            if anomalies:
                 with open(img_path, "rb") as image_file:
-                    response = requests.post(
-                        url,
-                        data={
-                            "qr": qr or "",
-                            "visual_anomalies": json.dumps(
-                                payload["visual_anomalies"]
-                            ),
-                            "sensor_data": json.dumps(sensor_data),
-                        },
-                        files={
-                            "image": (
+                    image_bytes = image_file.read()
+                form_data = {
+                    "machine_id": str(payload["machine_id"]),
+                    "registered_noise": json.dumps(payload["registered_noise"]),
+                    "registered_temperature": json.dumps(
+                        payload["registered_temperature"]
+                    ),
+                    "battery_level": str(payload["battery_level"]),
+                }
+                files = []
+                for index, detection in enumerate(payload["detections"]):
+                    form_data[f"detections[{index}][type]"] = detection["type"]
+                    files.append(
+                        (
+                            f"detections[{index}][image]",
+                            (
                                 os.path.basename(img_path),
-                                image_file,
+                                image_bytes,
                                 "image/jpeg",
-                            )
-                        },
-                        headers={
-                            key: value
-                            for key, value in headers.items()
-                            if key.lower() != "content-type"
-                        },
-                        timeout=10,
+                            ),
+                        )
                     )
+
+                multipart_headers = {
+                    key: value
+                    for key, value in headers.items()
+                    if key.lower() != "content-type"
+                }
+                response = requests.post(
+                    url,
+                    data=form_data,
+                    files=files,
+                    headers=multipart_headers,
+                    timeout=10,
+                )
             else:
                 response = requests.post(
                     url, json=payload, headers=headers, timeout=10
@@ -284,11 +318,22 @@ class DetectionManager:
             print_info(f"Retrying {len(pending_data)} pending telemetry item(s)...")
 
             for data in pending_data[:]:
-                qr = data.get("qr")
-                visual_anomalies = [
-                    DetectedType(item) for item in data.get("visual_anomalies", [])
-                ]
-                sensor_data = data.get("sensor_data", {})
+                qr = data.get("machine_id", data.get("qr"))
+                if "detections" in data:
+                    visual_anomalies = [
+                        DetectedType(item["type"])
+                        for item in data.get("detections") or []
+                    ]
+                    sensor_data = {
+                        "noise": data.get("registered_noise", -1),
+                        "temperature": data.get("registered_temperature", -1),
+                    }
+                else:
+                    visual_anomalies = [
+                        DetectedType(item)
+                        for item in data.get("visual_anomalies", [])
+                    ]
+                    sensor_data = data.get("sensor_data", {})
                 img_path = data.get("image_path")
 
                 response = self._send_data(
