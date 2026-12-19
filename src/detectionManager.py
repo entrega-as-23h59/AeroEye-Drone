@@ -55,11 +55,16 @@ class DetectionManager:
 
     def start_main_loop(self):
         print_info(f"Detection loop started (every {self.time_between_calls:.1f}s).")
+        last_ping_time = datetime.now()
         while True:
             sleep(self.time_between_calls)
             print_info("--- detection cycle ---")
 
             qr = self._read_qr_code()
+
+            if (datetime.now() - last_ping_time).total_seconds() >= 60:
+                self._ping_server()
+                last_ping_time = datetime.now()
 
             if qr is None:
                 self._check_pending_data()
