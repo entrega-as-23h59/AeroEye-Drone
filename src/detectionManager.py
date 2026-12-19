@@ -240,14 +240,12 @@ class DetectionManager:
             return None
 
         url = f"{self.token_manager.api_url.rstrip('/')}/api/history"
-        url = "https://api.redylab.dpdns.org/api/history"
+        # url = "https://api.redylab.dpdns.org/api/history"
 
         print_info(f"Sending telemetry to {url}...")
 
         try:
-            # TODO: replace by comment
-            # token = self.token_manager.get_token()
-            token = '5|oIwR9FAhrJTZBHejOss0X6AoDIVLC1dsIsbO1xQlbcfab4d1'
+            token = self.token_manager.get_token()
         except Exception as e:
             print_error(f"Could not get an access token: {e}")
             if save_on_failure:
@@ -413,10 +411,42 @@ class DetectionManager:
                     item
                     for item in self._anomalies_cell
                     if not (
-                        item[0] == machine
-                        and frozenset(item[1]) == anomaly_group
+                            item[0] == machine
+                            and frozenset(item[1]) == anomaly_group
                     )
                 ]
                 return True
 
+            return False
+
+    def _ping_server(self) -> bool:
+        if self.token_manager is None:
+            print_warning("Cannot ping server: TokenManager is not available.")
+            return False
+
+        url = f"{self.token_manager.api_url.rstrip('/')}/api/drones/ping"
+        try:
+            token = self.token_manager.get_token()
+        except Exception as e:
+            print_error(f"Could not get an access token for ping: {e}")
+            return False
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+
+        body = {
+            "ping": "ping",
+            "timestamp": datetime.now().isoformat(),
+            "battery_level": random.randint(20, 100)
+        }
+
+        try:
+            response = requests.get(url, headers=headers, json=body, timeout=5)
+            response.raise_for_status()
+            print_info(f"Ping successful (HTTP {response.status_code}).")
+            return True
+        except requests.RequestException as e:
+            print_warning(f"Ping failed: {e}")
             return False

@@ -55,7 +55,7 @@ class TokenManager:
         for attempt in range(1, retries + 1):
             try:
                 resp = requests.post(
-                    f"{self.api_url}/auth/refresh",
+                    f"{self.api_url.rstrip('/')}/api/auth/refresh",
                     json={"refresh_token": self._refresh_token},
                     timeout=10,
                 )
@@ -96,7 +96,7 @@ class TokenManager:
             except requests.RequestException as e:
                 if attempt == retries:
                     return None
-                if self.api_url.startswith("https://example.com"):
+                if self.api_url.rstrip('/').startswith("https://example.com"):
                     print_warning("Test URL matched, returning None")
                     return None
                 sleep_for = min(delay * (2 ** (attempt - 1)), 30.0)
