@@ -55,7 +55,7 @@ class TokenManager:
         for attempt in range(1, retries + 1):
             try:
                 resp = requests.post(
-                    f"{self.api_url.rstrip('/')}/api/auth/refresh",
+                    f"{self.api_url.rstrip('/')}/api/drones/token/refresh",
                     json={"refresh_token": self._refresh_token},
                     timeout=10,
                 )

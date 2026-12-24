@@ -95,6 +95,9 @@ class InitialSetup:
 
     def _connect_wifi(self, wifi_ssid: str, wifi_password: str) -> bool:
         print_info(f"Connecting to Wi-Fi '{wifi_ssid}'...")
+        if wifi_ssid == "example":
+            print_info("Using example Wi-Fi credentials.")
+            return True
         try:
             subprocess.run(
                 ["nmcli", "connection", "delete", wifi_ssid],
