@@ -70,7 +70,7 @@ class TokenManager:
 
                 data = data.get("data", data)
 
-                access_token = data.get("access_token")
+                access_token = data.get("token")
                 if not access_token:
                     print_error("Refresh response is missing 'access_token'.")
                     return None
