@@ -56,7 +56,7 @@ class TokenManager:
             try:
                 resp = requests.post(
                     f"{self.api_url.rstrip('/')}/api/drones/token/refresh",
-                    json={"refresh_token": self._refresh_token},
+                    headers={"Authorization": f"Bearer {self._refresh_token}"},
                     timeout=10,
                 )
                 if resp.status_code in (401, 403):
