@@ -1,3 +1,4 @@
+from requests import request
 import os
 import subprocess
 import sys
@@ -23,40 +24,53 @@ def run_camera(token_manager: TokenManager | None):
     os.makedirs(shm_dir, exist_ok=True)
     frame_path = os.path.join(shm_dir, "latest_frame.jpg")
 
+    token = token_manager.get_token() if token_manager else None
+
+    if not token:
+        print_error("Could not obtain access token for camera stream.")
+        return
+
+    url = f"{token_manager.api_url.rstrip('/')}/api/drones/stream"
+    response = request("GET", url, headers={"Authorization": f"Bearer {token}"})
+
+    if response.status_code != 200:
+        print_error("Could not get RTSP URL for camera stream.")
+        return
+
+    id = response.json().get("drone_id")
+    if not id:
+        print_error("Could not extract RTSP URL from the API response.")
+        return
+
     cmd = [
         "ffmpeg",
         "-nostdin",
+        "-loglevel", "error",
+        "-stats",
         "-f", "v4l2",
         "-input_format", "mjpeg",
         "-video_size", "1280x720",
-        "-framerate", "30",
+        "-framerate", "15",
         "-i", "/dev/video0",
         "-filter_complex",
         (
             "[0:v]split=2[v_webrtc][v_ai];"
-            "[v_webrtc]v360=flat:equirect:ih_fov=120:iv_fov=85:h_fov=120:v_fov=85:w=426:h=302:interp=linear,"
-            "pad=1280:640:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p[out_webrtc];"
+            "[v_webrtc]v360=flat:equirect:ih_fov=120:iv_fov=85:w=1280:h=640:interp=linear,format=yuv420p[out_webrtc];"
             "[v_ai]fps=1,format=yuv420p[out_ai]"
         ),
         "-map", "[out_webrtc]",
-        "-c:v", "libvpx",
-        "-deadline", "realtime",
-        "-cpu-used", "8",
-        "-threads", "4",
-        "-slices", "4",
-        "-lag-in-frames", "0",
-        "-auto-alt-ref", "0",
-        "-error-resilient", "1",
-        "-g", "30",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
+        "-g", "15",
+        "-keyint_min", "15",
+        "-sc_threshold", "0",
         "-b:v", "1500k",
         "-maxrate", "1500k",
-        "-bufsize", "1M",
-        "-an",
-        "-fflags", "nobuffer",
-        "-flags", "low_delay",
+        "-bufsize", "1500k",
         "-rtsp_transport", "tcp",
         "-f", "rtsp",
-        "rtsp://127.0.0.1:8554/cam360",
+        f"rtsp://127.0.0.1:8554/drone{id}?token={token}",
         "-map", "[out_ai]",
         "-q:v", "3",
         "-update", "1",
@@ -76,10 +90,6 @@ def run_camera(token_manager: TokenManager | None):
         print_info("Camera stream stopped.")
     else:
         print_warning(f"Camera stream (ffmpeg) exited with code {result.returncode}.")
-
-def run_mediamtx():
-    print_info("Starting MediaMTX server...")
-    subprocess.run(["mediamtx"], check=False)
 
 
 def run_detection(token_manager: TokenManager | None):
@@ -178,16 +188,13 @@ def main(interface: str | None = None):
     if token_manager is None:
         return
 
-    mediamtx_thread = threading.Thread(target=run_mediamtx, daemon=True)
-    sleep(1)
     cam_thread = threading.Thread(target=run_camera, args=(token_manager,), daemon=True)
+    sleep(1)
     detection_thread = threading.Thread(target=run_detection, args=(token_manager,), daemon=True)
 
-    mediamtx_thread.start()
     cam_thread.start()
     detection_thread.start()
 
-    mediamtx_thread.join()
     cam_thread.join()
     detection_thread.join()
 
