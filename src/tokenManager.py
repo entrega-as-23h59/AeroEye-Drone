@@ -64,6 +64,11 @@ class TokenManager:
 
                 resp.raise_for_status()
                 data = resp.json()
+                if not isinstance(data, dict):
+                    print_error(f"Unexpected refresh response format: {data}")
+                    return None
+
+                data = data.get("data", data)
 
                 access_token = data.get("access_token")
                 if not access_token:
