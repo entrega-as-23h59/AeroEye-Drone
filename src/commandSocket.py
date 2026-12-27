@@ -28,6 +28,8 @@ WS_KEY_ENVS = (WS_KEY_ENV, "REVERB_APP_KEY", "PUSHER_APP_KEY", "WS_KEY")
 PRODUCTION_DOMAIN = "redylab.dpdns.org"
 PRODUCTION_WS_HOST = f"ws.{PRODUCTION_DOMAIN}"
 LOCAL_WS_PORT = "8080"
+# Public identifier (the Unity app ships it too); the secret stays on the server.
+PRODUCTION_APP_KEY = "401155b054f85e6ad85a9d7c020844af"
 
 CONNECT_TIMEOUT_SECONDS = 15.0
 POLL_SECONDS = 1.0
@@ -45,8 +47,13 @@ def get_setting(name: str) -> str:
     return (value or "").strip()
 
 
-def _app_key() -> str:
-    return next((value for value in map(get_setting, WS_KEY_ENVS) if value), "")
+def _is_production(host: str) -> bool:
+    return host == PRODUCTION_DOMAIN or host.endswith(f".{PRODUCTION_DOMAIN}")
+
+
+def _app_key(api_host: str) -> str:
+    key = next((value for value in map(get_setting, WS_KEY_ENVS) if value), "")
+    return key or (PRODUCTION_APP_KEY if _is_production(api_host) else "")
 
 
 def _with_pusher_query(url: str) -> str:
@@ -64,7 +71,9 @@ def build_websocket_url(api_url: str) -> str | None:
     ``AEROEYE_WS_PORT`` override those parts, and ``AEROEYE_WS_URL`` replaces
     the whole URL (the ``/app/<key>`` path is added when missing).
     """
-    key = _app_key()
+    api = urlsplit(api_url)
+    api_host = api.hostname or "localhost"
+    key = _app_key(api_host)
     explicit = get_setting(WS_URL_ENV)
     if explicit:
         parts = urlsplit(explicit)
@@ -77,9 +86,7 @@ def build_websocket_url(api_url: str) -> str | None:
     if not key:
         return None
 
-    api = urlsplit(api_url)
-    api_host = api.hostname or "localhost"
-    if api_host == PRODUCTION_DOMAIN or api_host.endswith(f".{PRODUCTION_DOMAIN}"):
+    if _is_production(api_host):
         scheme, host, port = "wss", PRODUCTION_WS_HOST, ""
     else:
         scheme = "wss" if api.scheme == "https" else "ws"
@@ -153,8 +160,14 @@ class CommandSocket:
         token = self._token_manager.get_token(stop_event=self._stop)
         if not token:
             raise RuntimeError("could not obtain an access token")
-        channel = f"private-drones.{self._get_drone_id(token)}.commands"
-        self._connect_and_listen(url, channel, token)
+        try:
+            channel = f"private-drones.{self._get_drone_id(token)}.commands"
+            self._connect_and_listen(url, channel, token)
+        except requests.HTTPError as e:
+            # A revoked token would otherwise be reused until it expires.
+            if e.response is not None and e.response.status_code == 401:
+                self._token_manager.invalidate(token)
+            raise
 
     def _connect_and_listen(self, url: str, channel: str, token: str):
         print_info(f"Connecting command socket to {urlsplit(url).netloc}...")

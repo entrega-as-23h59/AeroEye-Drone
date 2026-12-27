@@ -58,6 +58,12 @@ class TokenManager:
             return None
         return self._access_token
 
+    def invalidate(self, token: str):
+        """Forget an access token the server rejected, so the next call refreshes it."""
+        with self._lock:
+            if self._access_token == token:
+                self._access_token = None
+
     def rotate(
         self,
         stop_event: threading.Event | None = None,
