@@ -2,9 +2,8 @@ import os
 import queue
 import subprocess
 import threading
-from collections import deque
 from pathlib import Path
-from time import monotonic, sleep
+from time import sleep
 
 import requests
 from dotenv import dotenv_values
@@ -22,118 +21,26 @@ REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
 TOKEN_STARTUP_GRACE_SECONDS = 30.0
 SETUP_STOP_TIMEOUT_SECONDS = 10.0
 CAMERA_RETRY_SECONDS = 5.0
-CAMERA_POLL_SECONDS = 1.0
-# ffmpeg saves a frame every second. Restart it if they stop coming.
-CAMERA_START_TIMEOUT_SECONDS = 60.0
-CAMERA_STALL_TIMEOUT_SECONDS = 30.0
-FRAME_PATH = "/dev/shm/aeroeye/latest_frame.jpg"
 # Where mediamtx runs, e.g. rtsp://192.168.1.10:8554
 RTSP_URL_ENV = "AEROEYE_RTSP_URL"
 DEFAULT_RTSP_URL = "rtsp://127.0.0.1:8554"
-
-
-def find_camera() -> str | None:
-    """Return the connected camera's device path, or None if there is none.
-
-    A USB camera can come back as /dev/video1 after a disconnect, so prefer its
-    stable by-id name.
-    """
-    usb_cameras = sorted(Path("/dev/v4l/by-id").glob("*-video-index0"))
-    for device in [*usb_cameras, Path("/dev/video0")]:
-        if device.exists():
-            return str(device)
-    return None
-
-
-def wait_for_camera() -> str:
-    device = find_camera()
-    if device is None:
-        print_warning("Camera disconnected; waiting for it to come back...")
-        while device is None:
-            sleep(CAMERA_POLL_SECONDS)
-            device = find_camera()
-        print_info(f"Camera connected: {device}")
-    return device
-
-
-def remove_last_frame():
-    """Keep detection from analysing an old picture while there is no camera."""
-    Path(FRAME_PATH).unlink(missing_ok=True)
 
 
 def run_camera(token_manager: TokenManager):
     """Keep the camera stream running, restarting it whenever it stops."""
     while True:
         try:
-            stream_camera(token_manager, wait_for_camera())
+            stream_camera(token_manager)
         except Exception as e:
             print_error(f"Camera stream failed: {e}")
         sleep(CAMERA_RETRY_SECONDS)
 
 
-def stop_ffmpeg(process: subprocess.Popen):
-    """Let ffmpeg release the camera and the stream before forcing it."""
-    process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=10)
-
-
-def run_ffmpeg(cmd: list[str], secret: str):
-    """Run ffmpeg until it exits, or stop it if frames stop arriving."""
-    remove_last_frame()
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-    )
-    # FFmpeg can be noisy, so only its last errors are logged, when it stops.
-    errors = deque(maxlen=8)
-    reader = threading.Thread(
-        target=lambda: errors.extend(process.stderr), daemon=True
-    )
-    reader.start()
-    started = monotonic()
-    try:
-        last_frame = None
-        deadline = monotonic() + CAMERA_START_TIMEOUT_SECONDS
-        while True:
-            try:
-                code = process.wait(timeout=CAMERA_POLL_SECONDS)
-                print_warning(
-                    f"Camera stream (ffmpeg) exited with code {code} "
-                    f"after {monotonic() - started:.0f}s."
-                )
-                return
-            except subprocess.TimeoutExpired:
-                pass
-
-            try:
-                frame = os.stat(FRAME_PATH).st_mtime_ns
-            except FileNotFoundError:
-                frame = None
-            if frame != last_frame:
-                last_frame = frame
-                deadline = monotonic() + CAMERA_STALL_TIMEOUT_SECONDS
-            elif monotonic() >= deadline:
-                print_warning("No new camera frames; restarting the stream.")
-                return
-    finally:
-        if process.poll() is None:
-            stop_ffmpeg(process)
-        remove_last_frame()
-        reader.join(timeout=2)
-        for line in list(errors):
-            print_warning(f"ffmpeg: {line.strip().replace(secret, '***')}")
-
-
-def stream_camera(token_manager: TokenManager, device: str):
+def stream_camera(token_manager: TokenManager):
     print_info("Starting camera stream...")
-    os.makedirs(os.path.dirname(FRAME_PATH), exist_ok=True)
+    shm_dir = "/dev/shm/aeroeye"
+    os.makedirs(shm_dir, exist_ok=True)
+    frame_path = os.path.join(shm_dir, "latest_frame.jpg")
 
     token = token_manager.get_token()
 
@@ -162,11 +69,12 @@ def stream_camera(token_manager: TokenManager, device: str):
         "ffmpeg",
         "-nostdin",
         "-loglevel", "error",
+        "-stats",
         "-f", "v4l2",
         "-input_format", "mjpeg",
         "-video_size", "1280x720",
         "-framerate", "15",
-        "-i", device,
+        "-i", "/dev/video0",
         "-filter_complex",
         (
             "[0:v]split=2[v_webrtc][v_ai];"
@@ -189,10 +97,22 @@ def stream_camera(token_manager: TokenManager, device: str):
         "-map", "[out_ai]",
         "-q:v", "3",
         "-update", "1",
-        "-y", FRAME_PATH,
+        "-y", frame_path,
     ]
 
-    run_ffmpeg(cmd, secret=token)
+    # FFmpeg is noisy and its output would flood the application log. Keep the
+    # console clean and only report whether the process exited unexpectedly.
+    print_info("Camera stream started (ffmpeg output suppressed).")
+    result = subprocess.run(
+        cmd,
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        print_info("Camera stream stopped.")
+    else:
+        print_warning(f"Camera stream (ffmpeg) exited with code {result.returncode}.")
 
 
 def run_detection(token_manager: TokenManager | None):
