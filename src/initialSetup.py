@@ -32,15 +32,28 @@ class InitialSetup:
         dotenv_path: str,
         interface: str = "wlan0",
         device_name: str = "AeroEye-Setup",
+        on_success=None,
     ):
         self.dotenv_path = dotenv_path
         self.interface = interface
         self.device_name = device_name
+        # Optional callback invoked after a new token is validated and before
+        # persisting it. Returning False tells provisioning to abort because a
+        # competing startup path (the saved token) already succeeded.
+        self.on_success = on_success
         self._done_event = threading.Event()
+        self._stop_event = threading.Event()
         self._rx_buffer = bytearray()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: BlessServer | None = None
         self._status_char: BlessGATTCharacteristic | None = None
+
+    def stop(self):
+        """Ask the provisioning server to stop and clean up Bluetooth."""
+        self._stop_event.set()
+
+    def _is_stopped(self) -> bool:
+        return self._stop_event.is_set()
 
     def _run_quiet(self, *cmd: str, timeout: float = 10):
         try:
@@ -212,6 +225,8 @@ class InitialSetup:
             self._process_payload(raw)
 
     def _process_payload(self, raw: bytes):
+        if self._is_stopped():
+            return
         try:
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
@@ -229,6 +244,8 @@ class InitialSetup:
             if not self._connect_wifi(wifi_ssid, wifi_password):
                 self._publish("error:wifi")
                 return
+            if self._is_stopped():
+                return
 
             self._publish("checking:token")
             token_manager = TokenManager(
@@ -237,14 +254,27 @@ class InitialSetup:
                 env_path=self.dotenv_path,
             )
             try:
-                token_manager.get_token()
+                token = token_manager.get_token(stop_event=self._stop_event)
             except Exception as e:
                 print_warning(f"Token refresh error: {e}")
+                if not self._is_stopped():
+                    self._publish("error:token")
+                return
+            if self._is_stopped():
+                return
+            if not token:
                 self._publish("error:token")
                 return
 
-            if not token_manager.persist():
-                self._publish("error:persist")
+            if self.on_success is not None:
+                if self.on_success() is False:
+                    return
+            if self._is_stopped():
+                return
+
+            if not token_manager.persist(stop_event=self._stop_event):
+                if not self._is_stopped():
+                    self._publish("error:persist")
                 return
 
             self._publish("checking:sensors")
@@ -264,22 +294,31 @@ class InitialSetup:
             self._publish(f"sensors:{temp};{sound};{photo}")
 
 
+            if self._is_stopped():
+                return
             self._publish("ok")
             self._done_event.set()
         except Exception as e:
             print_error(f"BLE provisioning error: {e}")
-            self._publish(f"error:{str(e)[:80]}")
+            if not self._is_stopped():
+                self._publish(f"error:{str(e)[:80]}")
 
     async def _serve_ble(self):
+        if self._is_stopped():
+            return
         self._prepare_bluetooth()
         self._loop = asyncio.get_running_loop()
-
-        # BlueZ can take a moment to power the adapter back up after cleanup.
-        await asyncio.sleep(1.0)
 
         server: BlessServer | None = None
         started = False
         try:
+            if self._is_stopped():
+                return
+            # BlueZ can take a moment to power the adapter back up after cleanup.
+            await asyncio.sleep(1.0)
+            if self._is_stopped():
+                return
+
             server = BlessServer(name=self.device_name)
             self._server = server
             server.write_request_func = self._on_write
@@ -322,11 +361,14 @@ class InitialSetup:
             started = True
             print_info(f"BLE pairing mode active! Advertising as '{self.device_name}'...")
 
-            while not self._done_event.is_set():
+            while (
+                not self._done_event.is_set()
+                and not self._stop_event.is_set()
+            ):
                 await asyncio.sleep(0.25)
         finally:
             # Give the phone a moment to receive the final status notification.
-            if self._done_event.is_set():
+            if self._done_event.is_set() and not self._stop_event.is_set():
                 await asyncio.sleep(1.0)
             if server is not None and started:
                 try:

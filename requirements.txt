@@ -6,3 +6,5 @@ gpiozero>=2.0.1.post3
 pillow
 pyzbar
 adafruit-circuitpython-dht
+numpy
+tensorflow

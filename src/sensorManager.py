@@ -48,7 +48,7 @@ class SensorManager:
                 if temp is not None:
                     readings.append(float(temp))
                     self._last_temperature = float(temp)
-            except RuntimeError:
+            except (RuntimeError, OverflowError):
                 pass
 
             if (monotonic() - start) >= measure_time:

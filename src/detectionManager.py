@@ -11,6 +11,9 @@ import requests
 from PIL import Image
 from pyzbar.pyzbar import decode
 
+import numpy as np
+from tensorflow import keras
+
 from sensorManager import SensorManager
 from tokenManager import TokenManager
 from tools import print_error, print_info, print_warning
@@ -18,12 +21,16 @@ from tools import print_error, print_info, print_warning
 
 class DetectedType(Enum):
     # visual
+    NONE = "none"
     SMOKE = "smoke"
     OIL_LEAK = "oil_leak"
 
     # sensors
     TEMPERATURE = "temperature"
     NOISE = "noise"
+
+
+MODEL_CLASSES = [DetectedType.NONE, DetectedType.OIL_LEAK, DetectedType.SMOKE]
 
 
 class DetectionManager:
@@ -46,6 +53,7 @@ class DetectionManager:
         self._min_confidence = 0.8
         self._pending_data_json = "./pending_data.json"
         self._lock = threading.RLock()
+        self._model = None
 
         print_info(
             f"DetectionManager initialized with model_path='{self.model_path}', "
@@ -54,6 +62,14 @@ class DetectionManager:
         )
 
     def start_main_loop(self):
+        print_info("Loading AI model...")
+        try:
+            model = keras.models.load_model('model/07_ModelT_FE_Aug_Dropout_FineTuning.keras')
+            self._model = model
+        except Exception as e:
+            print_error(f"Failed to load AI model from '{self.model_path}': {e}")
+            return
+
         print_info(f"Detection loop started (every {self.time_between_calls:.1f}s).")
         last_ping_time = datetime.now()
         while True:
@@ -109,19 +125,23 @@ class DetectionManager:
             print_warning("No photo_path is configured.")
             return None
 
-        # TODO: run the TFLite model on self.photo_path.
+        try:
+            img = keras.utils.load_img(self.photo_path, target_size=(150, 150), interpolation='bilinear')
+            x = np.expand_dims(keras.utils.img_to_array(img), 0)
 
-        # example return
+            probs = self._model.predict(x)[0]
+            predicted = MODEL_CLASSES[int(np.argmax(probs))]
+        except Exception as e:
+            print_error(f"Failed to process image for AI detection: {e}")
+            return None
+
         results = [
             {
-                "label": "oil_leak",
-                "confidence": 0.45,
-            },
-            {
-                "label": "smoke",
-                "confidence": 0.84,
-            },
+                "label": predicted.value,
+                "confidence": float(probs[int(np.argmax(probs))]),
+            }
         ]
+
         print_info(f"AI results: {results}")
         return results
 

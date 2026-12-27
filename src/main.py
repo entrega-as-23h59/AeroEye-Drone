@@ -1,5 +1,6 @@
 from requests import request
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -16,6 +17,8 @@ from tools import print_error, print_info, print_warning
 
 DOTENV_PATH = str(Path(__file__).resolve().parent.parent / ".env")
 REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
+TOKEN_STARTUP_GRACE_SECONDS = 30.0
+SETUP_STOP_TIMEOUT_SECONDS = 10.0
 
 
 def run_camera(token_manager: TokenManager | None):
@@ -140,7 +143,12 @@ def detect_wifi_interface(default: str = "wlan0") -> str:
     return default
 
 
-def init_token_manager(env: dict[str, str]) -> TokenManager | None | bool:
+def init_token_manager(
+    env: dict[str, str],
+    stop_event: threading.Event | None = None,
+    retries: int | None = 30,
+    delay: float = 2.0,
+) -> TokenManager | None | bool:
     print_info("Initializing TokenManager...")
     token_manager = TokenManager(
         api_url=env["API_URL"],
@@ -148,36 +156,201 @@ def init_token_manager(env: dict[str, str]) -> TokenManager | None | bool:
         env_path=DOTENV_PATH,
     )
     try:
-        token_manager.get_token()
+        token = token_manager.get_token(
+            stop_event=stop_event,
+            retries=retries,
+            delay=delay,
+        )
     except AuthRevokedError as e:
         print_error(f"Refresh token rejected: {e}")
         return None
     except Exception as e:
         print_error(f"Could not refresh the access token: {e}")
         return False
+    if not token:
+        if stop_event is not None and stop_event.is_set():
+            print_info("Token connection attempt cancelled.")
+            return False
+        print_error("Could not obtain an access token from the server.")
+        return False
     return token_manager
 
 
-def prepare(interface: str) -> TokenManager | None:
-    for attempt in range(2):
-        env = get_valid_env()
-        if env is not None:
-            print_info("Validating refresh token...")
-            token_manager = init_token_manager(env)
-            if isinstance(token_manager, TokenManager):
-                return token_manager
-            if token_manager is False:
-                return None
-            print_warning("Invalid refresh token.")
-        else:
-            print_warning("Missing or invalid .env file.")
+def _validate_after_setup() -> TokenManager | None:
+    env = get_valid_env()
+    if env is None:
+        print_warning("Missing or invalid .env file.")
+        print_error("Initial setup did not produce valid credentials.")
+        return None
 
-        if attempt == 0:
-            print_warning("Running initial setup...")
-            InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
-        else:
-            print_error("Initial setup did not produce valid credentials.")
+    print_info("Validating refresh token...")
+    token_manager = init_token_manager(env)
+    if isinstance(token_manager, TokenManager):
+        return token_manager
+    if token_manager is None:
+        print_warning("Invalid refresh token.")
+    print_error("Initial setup did not produce valid credentials.")
     return None
+
+
+def _run_initial_setup(interface: str) -> TokenManager | None:
+    print_warning("Running initial setup...")
+    InitialSetup(dotenv_path=DOTENV_PATH, interface=interface).run()
+    return _validate_after_setup()
+
+
+def _connect_or_setup(env: dict[str, str], interface: str) -> TokenManager | None:
+    """Connect with saved credentials, falling back to BLE provisioning.
+
+    The saved token keeps retrying in the background for a short grace period.
+    If it still has no internet after that, BLE provisioning starts in parallel
+    so the device remains usable without waiting for the full retry budget.
+    Whichever path succeeds first wins.
+    """
+    worker_stop = threading.Event()
+    events: queue.Queue = queue.Queue()
+
+    def token_worker():
+        try:
+            result = init_token_manager(
+                env,
+                stop_event=worker_stop,
+                retries=None,  # keep retrying while BLE setup is active
+            )
+        except Exception as e:
+            print_error(f"Token startup attempt failed: {e}")
+            result = False
+        events.put(("token", result))
+
+    token_thread = threading.Thread(
+        target=token_worker,
+        name="token-startup",
+        daemon=True,
+    )
+    token_thread.start()
+
+    first_event = None
+    try:
+        first_event = events.get(timeout=TOKEN_STARTUP_GRACE_SECONDS)
+    except queue.Empty:
+        pass
+
+    if first_event is not None:
+        kind, result = first_event
+        if kind == "token":
+            if isinstance(result, TokenManager):
+                return result
+            if result is None:
+                print_warning("Invalid refresh token.")
+            else:
+                print_warning("Could not connect with the saved credentials.")
+            return _run_initial_setup(interface)
+        raise RuntimeError(f"Unexpected startup event: {kind}")
+
+    print_warning(
+        f"No access token after {TOKEN_STARTUP_GRACE_SECONDS:.0f}s. "
+        "Starting BLE setup while the token connection keeps retrying..."
+    )
+
+    decision_lock = threading.Lock()
+    token_won = threading.Event()
+    setup_committed = threading.Event()
+    setup_done = threading.Event()
+
+    setup = InitialSetup(dotenv_path=DOTENV_PATH, interface=interface)
+
+    def on_setup_success():
+        with decision_lock:
+            if token_won.is_set():
+                return False
+            setup_committed.set()
+            # Stop the losing token request before writing the new .env so it
+            # cannot overwrite the freshly provisioned credentials.
+            worker_stop.set()
+        print_info(
+            "BLE provisioning obtained valid credentials; "
+            "ignoring the pending token connection attempt."
+        )
+        return True
+
+    # Assign after construction so simple stand-ins/fakes still work.
+    setup.on_success = on_setup_success
+
+    def setup_worker():
+        try:
+            setup.run()
+        except Exception as e:
+            print_error(f"BLE provisioning failed: {e}")
+        finally:
+            setup_done.set()
+            events.put(("setup_done", None))
+
+    setup_thread = threading.Thread(
+        target=setup_worker,
+        name="ble-setup",
+        daemon=True,
+    )
+    setup_thread.start()
+
+    while True:
+        kind, result = events.get()
+
+        if kind == "token":
+            if isinstance(result, TokenManager):
+                with decision_lock:
+                    setup_won = setup_committed.is_set()
+                    if not setup_won:
+                        token_won.set()
+                if setup_won:
+                    print_info(
+                        "Ignoring token refresh result because BLE provisioning "
+                        "already succeeded."
+                    )
+                    continue
+
+                print_info(
+                    "Access token available; stopping BLE provisioning and "
+                    "continuing with the saved credentials."
+                )
+                stop = getattr(setup, "stop", None)
+                if callable(stop):
+                    stop()
+                if not setup_done.wait(timeout=SETUP_STOP_TIMEOUT_SECONDS):
+                    print_warning(
+                        "BLE setup is still shutting down; continuing with the "
+                        "access token."
+                    )
+                return result
+
+            if result is None:
+                print_warning(
+                    "Saved refresh token was rejected while BLE setup is active."
+                )
+            elif not worker_stop.is_set():
+                print_warning(
+                    "Saved token connection attempt finished without a token; "
+                    "waiting for BLE setup."
+                )
+            continue
+
+        if kind == "setup_done":
+            if setup_committed.is_set():
+                worker_stop.set()
+                return _validate_after_setup()
+            print_error("Initial setup did not produce valid credentials.")
+            token_won.set()
+            worker_stop.set()
+            return None
+
+
+def prepare(interface: str) -> TokenManager | None:
+    env = get_valid_env()
+    if env is None:
+        print_warning("Missing or invalid .env file.")
+        return _run_initial_setup(interface)
+
+    print_info("Validating refresh token...")
+    return _connect_or_setup(env, interface)
 
 
 def main(interface: str | None = None):
