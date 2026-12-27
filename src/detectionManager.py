@@ -175,7 +175,8 @@ class DetectionManager:
         noise = self.sensor_manager.get_sound(2)
         sensor_data = {
             "temperature": self.sensor_manager.get_temperature(2),
-            "noise": noise.get("db", -1) if noise else -1,
+            # Real readings start at 40 dB; 0 means the sensor is unavailable.
+            "noise": (noise or {}).get("db") or None,
         }
         print_info(f"Sensor data: {sensor_data}")
         return sensor_data
@@ -235,8 +236,8 @@ class DetectionManager:
 
             payload = {
                 "machine_id": qr,
-                "registered_noise": sensor_data.get("noise", -1),
-                "registered_temperature": sensor_data.get("temperature", -1),
+                "registered_noise": sensor_data.get("noise"),
+                "registered_temperature": sensor_data.get("temperature"),
                 "battery_level": random.randint(20, 100),
                 "recorded_at": datetime.now().isoformat(),
                 "detections": (
