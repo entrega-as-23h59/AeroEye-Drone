@@ -2,6 +2,7 @@ import os
 import queue
 import subprocess
 import threading
+from collections import deque
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -20,11 +21,11 @@ MODEL_PATH = str(Path(__file__).resolve().parent.parent / "model" / "model.tflit
 REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
 TOKEN_STARTUP_GRACE_SECONDS = 30.0
 SETUP_STOP_TIMEOUT_SECONDS = 10.0
-CAMERA_RETRY_SECONDS = 2.0
+CAMERA_RETRY_SECONDS = 5.0
 CAMERA_POLL_SECONDS = 1.0
 # ffmpeg saves a frame every second. Restart it if they stop coming.
-CAMERA_START_TIMEOUT_SECONDS = 30.0
-CAMERA_STALL_TIMEOUT_SECONDS = 10.0
+CAMERA_START_TIMEOUT_SECONDS = 60.0
+CAMERA_STALL_TIMEOUT_SECONDS = 30.0
 FRAME_PATH = "/dev/shm/aeroeye/latest_frame.jpg"
 # Where mediamtx runs, e.g. rtsp://192.168.1.10:8554
 RTSP_URL_ENV = "AEROEYE_RTSP_URL"
@@ -70,20 +71,43 @@ def run_camera(token_manager: TokenManager):
         sleep(CAMERA_RETRY_SECONDS)
 
 
-def run_ffmpeg(cmd: list[str]):
+def stop_ffmpeg(process: subprocess.Popen):
+    """Let ffmpeg release the camera and the stream before forcing it."""
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def run_ffmpeg(cmd: list[str], secret: str):
     """Run ffmpeg until it exits, or stop it if frames stop arriving."""
     remove_last_frame()
-    # FFmpeg is noisy and its output would flood the application log.
     process = subprocess.Popen(
-        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
     )
+    # FFmpeg can be noisy, so only its last errors are logged, when it stops.
+    errors = deque(maxlen=8)
+    reader = threading.Thread(
+        target=lambda: errors.extend(process.stderr), daemon=True
+    )
+    reader.start()
+    started = monotonic()
     try:
         last_frame = None
         deadline = monotonic() + CAMERA_START_TIMEOUT_SECONDS
         while True:
             try:
                 code = process.wait(timeout=CAMERA_POLL_SECONDS)
-                print_warning(f"Camera stream (ffmpeg) exited with code {code}.")
+                print_warning(
+                    f"Camera stream (ffmpeg) exited with code {code} "
+                    f"after {monotonic() - started:.0f}s."
+                )
                 return
             except subprocess.TimeoutExpired:
                 pass
@@ -100,9 +124,11 @@ def run_ffmpeg(cmd: list[str]):
                 return
     finally:
         if process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
+            stop_ffmpeg(process)
         remove_last_frame()
+        reader.join(timeout=2)
+        for line in list(errors):
+            print_warning(f"ffmpeg: {line.strip().replace(secret, '***')}")
 
 
 def stream_camera(token_manager: TokenManager, device: str):
@@ -136,7 +162,6 @@ def stream_camera(token_manager: TokenManager, device: str):
         "ffmpeg",
         "-nostdin",
         "-loglevel", "error",
-        "-stats",
         "-f", "v4l2",
         "-input_format", "mjpeg",
         "-video_size", "1280x720",
@@ -167,7 +192,7 @@ def stream_camera(token_manager: TokenManager, device: str):
         "-y", FRAME_PATH,
     ]
 
-    run_ffmpeg(cmd)
+    run_ffmpeg(cmd, secret=token)
 
 
 def run_detection(token_manager: TokenManager | None):
