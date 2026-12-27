@@ -2,7 +2,7 @@ import os
 import threading
 import time
 import requests
-from dotenv import set_key
+from dotenv import dotenv_values, set_key
 from tools import print_warning, print_error
 
 
@@ -171,7 +171,7 @@ class TokenManager:
         return self._persist(stop_event=stop_event)
 
     def _persist(self, stop_event: threading.Event | None = None) -> bool:
-        """Persist only API_URL and REFRESH_TOKEN.
+        """Persist API_URL and REFRESH_TOKEN, keeping any other setting.
 
         The access token lives in memory and Wi-Fi credentials live in
         NetworkManager. This is called only when the refresh token changes.
@@ -202,11 +202,15 @@ class TokenManager:
                 return False
 
             try:
+                values = dotenv_values(self.env_path, interpolate=False)
+                values["API_URL"] = self.api_url
+                values["REFRESH_TOKEN"] = self._refresh_token
                 with open(tmp_path, "w", encoding="utf-8"):
                     pass
-                set_key(tmp_path, "API_URL", self.api_url, quote_mode="always")
-                set_key(tmp_path, "REFRESH_TOKEN", self._refresh_token, quote_mode="always")
                 os.chmod(tmp_path, 0o600)
+                for key, value in values.items():
+                    if value is not None:
+                        set_key(tmp_path, key, value, quote_mode="always")
                 os.replace(tmp_path, self.env_path)
                 return True
             except Exception as e:

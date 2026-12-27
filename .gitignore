@@ -162,5 +162,12 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
 
-model
+# Only the TFLite model used in production is versioned.
+model/*
+!model/model.tflite
+
+# Runtime data
+commands.txt
+pending_data.json
+pending_images/
 

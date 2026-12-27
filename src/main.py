@@ -1,14 +1,14 @@
-from requests import request
 import os
 import queue
 import subprocess
-import sys
 import threading
 from pathlib import Path
 from time import sleep
 
+import requests
 from dotenv import dotenv_values
 
+from commandSocket import CommandSocket, clear_commands_file, get_setting
 from initialSetup import InitialSetup
 from tokenManager import AuthRevokedError, TokenManager
 from sensorManager import SensorManager
@@ -16,25 +16,42 @@ from detectionManager import DetectionManager
 from tools import print_error, print_info, print_warning
 
 DOTENV_PATH = str(Path(__file__).resolve().parent.parent / ".env")
+MODEL_PATH = str(Path(__file__).resolve().parent.parent / "model" / "model.tflite")
 REQUIRED_KEYS = ("API_URL", "REFRESH_TOKEN")
 TOKEN_STARTUP_GRACE_SECONDS = 30.0
 SETUP_STOP_TIMEOUT_SECONDS = 10.0
+CAMERA_RETRY_SECONDS = 5.0
+# Where mediamtx runs, e.g. rtsp://192.168.1.10:8554
+RTSP_URL_ENV = "AEROEYE_RTSP_URL"
+DEFAULT_RTSP_URL = "rtsp://127.0.0.1:8554"
 
 
-def run_camera(token_manager: TokenManager | None):
+def run_camera(token_manager: TokenManager):
+    """Keep the camera stream running, restarting it whenever it stops."""
+    while True:
+        try:
+            stream_camera(token_manager)
+        except Exception as e:
+            print_error(f"Camera stream failed: {e}")
+        sleep(CAMERA_RETRY_SECONDS)
+
+
+def stream_camera(token_manager: TokenManager):
     print_info("Starting camera stream...")
     shm_dir = "/dev/shm/aeroeye"
     os.makedirs(shm_dir, exist_ok=True)
     frame_path = os.path.join(shm_dir, "latest_frame.jpg")
 
-    token = token_manager.get_token() if token_manager else None
+    token = token_manager.get_token()
 
     if not token:
         print_error("Could not obtain access token for camera stream.")
         return
 
     url = f"{token_manager.api_url.rstrip('/')}/api/drones/stream"
-    response = request("GET", url, headers={"Authorization": f"Bearer {token}"})
+    response = requests.get(
+        url, headers={"Authorization": f"Bearer {token}"}, timeout=10
+    )
 
     if response.status_code != 200:
         print_error("Could not get RTSP URL for camera stream.")
@@ -44,6 +61,9 @@ def run_camera(token_manager: TokenManager | None):
     if not id:
         print_error("Could not extract RTSP URL from the API response.")
         return
+
+    rtsp_url = (get_setting(RTSP_URL_ENV) or DEFAULT_RTSP_URL).rstrip("/")
+    print_info(f"Streaming camera to {rtsp_url}/drone{id}")
 
     cmd = [
         "ffmpeg",
@@ -73,7 +93,7 @@ def run_camera(token_manager: TokenManager | None):
         "-bufsize", "1500k",
         "-rtsp_transport", "tcp",
         "-f", "rtsp",
-        f"rtsp://127.0.0.1:8554/drone{id}?token={token}",
+        f"{rtsp_url}/drone{id}?token={token}",
         "-map", "[out_ai]",
         "-q:v", "3",
         "-update", "1",
@@ -102,7 +122,7 @@ def run_detection(token_manager: TokenManager | None):
     detector_manager = DetectionManager(
         sensor_manager=sensor_manager,
         token_manager=token_manager,
-        model_path="model.tflite",
+        model_path=MODEL_PATH,
         time_between_calls=1.0,
     )
 
@@ -354,6 +374,7 @@ def prepare(interface: str) -> TokenManager | None:
 
 
 def main(interface: str | None = None):
+    clear_commands_file()
     interface = interface or detect_wifi_interface()
     print_info(f"Using Wi-Fi interface: {interface}")
 
@@ -362,13 +383,19 @@ def main(interface: str | None = None):
         return
 
     cam_thread = threading.Thread(target=run_camera, args=(token_manager,), daemon=True)
+    command_thread = threading.Thread(
+        target=CommandSocket(token_manager).run,
+        daemon=True,
+    )
     sleep(1)
     detection_thread = threading.Thread(target=run_detection, args=(token_manager,), daemon=True)
 
     cam_thread.start()
+    command_thread.start()
     detection_thread.start()
 
-    cam_thread.join()
+    # The other threads retry forever. If detection ends, exit so that systemd
+    # restarts the service.
     detection_thread.join()
 
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=AeroEye drone
+Wants=bluetooth.service
+After=network.target NetworkManager.service bluetooth.service
+
+[Service]
+# Runs as root: Wi-Fi/Bluetooth provisioning and GPIO need it.
+WorkingDirectory=@ROOT@
+ExecStart="@ROOT@/.venv/bin/python" -u src/main.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

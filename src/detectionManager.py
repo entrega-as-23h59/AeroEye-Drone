@@ -12,8 +12,8 @@ from PIL import Image
 from pyzbar.pyzbar import decode
 
 import numpy as np
-from tensorflow import keras
 
+from imageClassifier import ImageClassifier
 from sensorManager import SensorManager
 from tokenManager import TokenManager
 from tools import print_error, print_info, print_warning
@@ -64,8 +64,7 @@ class DetectionManager:
     def start_main_loop(self):
         print_info("Loading AI model...")
         try:
-            model = keras.models.load_model('model/07_ModelT_FE_Aug_Dropout_FineTuning.keras')
-            self._model = model
+            self._model = ImageClassifier(self.model_path)
         except Exception as e:
             print_error(f"Failed to load AI model from '{self.model_path}': {e}")
             return
@@ -126,10 +125,7 @@ class DetectionManager:
             return None
 
         try:
-            img = keras.utils.load_img(self.photo_path, target_size=(150, 150), interpolation='bilinear')
-            x = np.expand_dims(keras.utils.img_to_array(img), 0)
-
-            probs = self._model.predict(x)[0]
+            probs = self._model.predict(self.photo_path)
             predicted = MODEL_CLASSES[int(np.argmax(probs))]
         except Exception as e:
             print_error(f"Failed to process image for AI detection: {e}")

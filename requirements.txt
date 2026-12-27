@@ -2,9 +2,12 @@ python-dotenv
 requests
 bless
 adafruit-lgpio>=0.2.2.0; python_version >= "3.13"
+lgpio>=0.2.2.0; python_version < "3.13"
 gpiozero>=2.0.1.post3
 pillow
 pyzbar
 adafruit-circuitpython-dht
+gpiod>=2.2.2,<3
 numpy
-tensorflow
+ai-edge-litert>=2.5,<3
+websocket-client>=1.9,<2

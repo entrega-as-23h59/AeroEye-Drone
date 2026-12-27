@@ -1,0 +1,2 @@
+# Only for convert.py. Run it on a PC, not on the Raspberry Pi.
+tensorflow
