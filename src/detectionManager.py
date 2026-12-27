@@ -464,7 +464,7 @@ class DetectionManager:
         }
 
         try:
-            response = requests.get(url, headers=headers, json=body, timeout=5)
+            response = requests.post(url, headers=headers, json=body, timeout=5)
             response.raise_for_status()
             print_info(f"Ping successful (HTTP {response.status_code}).")
             return True
